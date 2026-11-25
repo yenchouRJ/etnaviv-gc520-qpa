@@ -1,8 +1,23 @@
 From 67928ae250697385c697bcb80f8804bfb43c2dcc Mon Sep 17 00:00:00 2001
-From: joey <joey@example.com>
+From: Joey Lu <yclu4@nuvoton.com>
 Date: Tue, 24 Nov 2026 14:41:26 +0800
 Subject: [PATCH] v4l2videodec: scaling decoder: sink caps without downstream
  size, CAPTURE S_FMT from downstream caps
+
+Let the stateful v4l2videodec (for example v4l2jpegdec) drive a decoder whose
+CAPTURE queue scales in hardware, as the Nuvoton MA35D1 VC8000 post-processor
+does.
+
+- getcaps: answer the sink caps from the probed OUTPUT caps (falling back to
+  the pad template before probing). The default proxy copied the size from
+  downstream onto the compressed caps, so a capsfilter such as
+  width=1024,height=600 made jpegparse fail with not-negotiated.
+- negotiate: keep the downstream size, do VIDIOC_S_FMT on the CAPTURE queue
+  with it (so the driver scales) and re-read the format afterwards. Without a
+  fixed downstream size the behaviour is unchanged.
+
+Upstream-Status: Inappropriate [MA35D1 PP scaler specific: Nuvoton driver scales on the CAPTURE queue]
+Signed-off-by: Joey Lu <yclu4@nuvoton.com>
 
 ---
  sys/v4l2/gstv4l2videodec.c | 42 ++++++++++++++++++++++++++++++--------

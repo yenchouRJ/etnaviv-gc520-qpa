@@ -1,9 +1,27 @@
 From 95891444eb8a897521a2fcd1c8ed42c42ad41b33 Mon Sep 17 00:00:00 2001
-From: yclu4 <yclu4@nuvoton.com>
+From: Joey Lu <yclu4@nuvoton.com>
 Date: Mon, 23 Nov 2026 14:49:43 +0800
-Subject: [PATCH 6/6] v4l2codecs: h264dec add-borders property (letterbox via
+Subject: [PATCH] v4l2codecs: h264dec add-borders property (letterbox via
  CAPTURE COMPOSE)
 
+Add an "add-borders" property to the stateless H.264 decoder, with the same
+meaning as in videoscale. When true, the decoder fits the display aspect
+ratio of the stream into the size requested by downstream, sets the picture
+position with VIDIOC_S_SELECTION(CAPTURE, COMPOSE) and keeps the output caps
+at the downstream size. The Nuvoton MA35D1 post-processor then scales into
+that rectangle of the CAPTURE buffer and the driver paints the bars, so a
+letterboxed video stays on a single display plane. The default (false) keeps
+the existing behaviour of stretching to the downstream size.
+
+- gstv4l2decoder.c/.h: new gst_v4l2_decoder_set_src_compose() helper.
+- gstv4l2codech264dec.c: the property (id 16, because the base decoder
+  installs its own ids from 1 without applying the offset) and the fitting
+  logic in negotiate.
+- gstv4l2format.h: add BGRx and RGB16 to the default video formats so they
+  can be negotiated with the property.
+
+Upstream-Status: Inappropriate [MA35D1 PP specific: Nuvoton PP picture-in-picture letterbox]
+Signed-off-by: Joey Lu <yclu4@nuvoton.com>
 ---
  sys/v4l2codecs/gstv4l2codech264dec.c | 35 +++++++++++++++++++++++++++-
  sys/v4l2codecs/gstv4l2decoder.c      | 25 ++++++++++++++++++++
