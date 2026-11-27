@@ -2,19 +2,21 @@
 /*
  * Hantro VPU codec driver - G1 family JPEG decoder (Nuvoton MA35D1 VC8000NanoD)
  *
- * Baseline, sequential, interleaved JPEG (8 bit, Huffman) is decoded by the HW and goes
- * straight into the post-processor in combined (pipeline) mode, so no full-size decoded
- * picture is written to memory.  Register layout: Decoder_swreg_map_v6 (swreg3-8, 12, 15-27,
- * 40); the Huffman code counts live in registers, the Huffman values and the quantisation
- * tables in a table buffer (swreg40).  Programming order follows the vendor JpegDecInitHW().
+ * Baseline, sequential, interleaved JPEG (8 bit, Huffman) is decoded by the
+ * hardware and goes straight into the post-processor in pipeline mode, so no
+ * full-size decoded picture is written to memory. The Huffman code counts live
+ * in registers (swreg16-26); the Huffman values and the quantisation tables
+ * are read from a table buffer (swreg40).
  *
- * Not supported (rejected with -EINVAL, the job fails, no HW access): progressive, lossless,
- * arithmetic, 12 bit, non-interleaved scans, CMYK, sizes outside 33..4096.
+ * Not supported (rejected with -EINVAL, the job fails, no hardware access):
+ * progressive, lossless, arithmetic, 12 bit, non-interleaved scans, CMYK, and
+ * sizes outside 33..4096.
  */
 
 #include <linux/bitfield.h>
 #include <linux/dma-mapping.h>
 #include <asm/unaligned.h>
+#include <media/jpeg.h>
 #include <media/v4l2-mem2mem.h>
 
 #include "hantro.h"
@@ -22,7 +24,7 @@
 #include "hantro_g1_regs.h"
 #include "hantro_jpeg.h"
 
-/* Decoder_swreg_map_v6 */
+/* Decoder registers */
 #define JPG_CTRL0_DEC_MODE_JPEG		(3U << 28)
 #define JPG_CTRL0_DEC_OUT_DIS		BIT(15)
 #define JPG_CTRL0_FILTERING_DIS		BIT(14)
@@ -137,7 +139,10 @@ static int jpeg_parse_dht(const u8 *p, const u8 *end, struct hantro_jpeg_hdr *h)
 	return 0;
 }
 
-/* Header of a baseline interleaved JPEG up to and including the SOS header; -EINVAL if unsupported */
+/*
+ * Parse a baseline interleaved JPEG up to and including the SOS header.
+ * Returns -EINVAL if it is unsupported.
+ */
 static int hantro_jpeg_parse(const u8 *buf, size_t len, struct hantro_jpeg_hdr *h)
 {
 	const u8 *p = buf, *end = buf + len;
@@ -145,7 +150,7 @@ static int hantro_jpeg_parse(const u8 *buf, size_t len, struct hantro_jpeg_hdr *
 	unsigned int i;
 
 	memset(h, 0, sizeof(*h));
-	if (len < 4 || get_unaligned_be16(p) != 0xffd8)
+	if (len < 4 || get_unaligned_be16(p) != (0xff00 | JPEG_MARKER_SOI))
 		return -EINVAL;
 	p += 2;
 
@@ -161,9 +166,10 @@ static int hantro_jpeg_parse(const u8 *buf, size_t len, struct hantro_jpeg_hdr *
 		if (p >= end)
 			return -EINVAL;
 		m = *p++;
-		if (m == 0xd8 || m == 0x01 || (m >= 0xd0 && m <= 0xd7))
+		if (m == JPEG_MARKER_SOI || m == JPEG_MARKER_TEM ||
+		    (m >= JPEG_MARKER_RST && m < JPEG_MARKER_RST + 8))
 			continue;
-		if (m == 0xd9 || m == 0x00)
+		if (m == JPEG_MARKER_EOI || m == 0x00)
 			return -EINVAL;
 		if (end - p < 2)
 			return -EINVAL;
@@ -172,7 +178,7 @@ static int hantro_jpeg_parse(const u8 *buf, size_t len, struct hantro_jpeg_hdr *
 			return -EINVAL;
 		s = p + 2;
 		switch (m) {
-		case 0xc0:		/* SOF0: baseline */
+		case JPEG_MARKER_SOF0:		/* baseline */
 			if (sof || seg < 8 + 3 || s[0] != 8)
 				return -EINVAL;
 			h->height = get_unaligned_be16(s + 1);
@@ -190,23 +196,24 @@ static int hantro_jpeg_parse(const u8 *buf, size_t len, struct hantro_jpeg_hdr *
 			}
 			sof = true;
 			break;
-		case 0xc1 ... 0xc3: case 0xc5 ... 0xc7: case 0xc9 ... 0xcb: case 0xcd ... 0xcf:
-		case 0xcc:		/* progressive, lossless, differential, arithmetic */
+		case JPEG_MARKER_SOF0 + 1 ... JPEG_MARKER_DHT - 1:
+		case JPEG_MARKER_DHT + 1 ... JPEG_MARKER_SOF0 + 15:
+			/* extended, progressive, lossless, differential, arithmetic */
 			return -EINVAL;
-		case 0xc4:
+		case JPEG_MARKER_DHT:
 			if (jpeg_parse_dht(s, p + seg, h))
 				return -EINVAL;
 			break;
-		case 0xdb:
+		case JPEG_MARKER_DQT:
 			if (jpeg_parse_dqt(s, p + seg, h))
 				return -EINVAL;
 			break;
-		case 0xdd:
+		case JPEG_MARKER_DRI:
 			if (seg != 4)
 				return -EINVAL;
 			h->restart = get_unaligned_be16(s);
 			break;
-		case 0xda: {		/* SOS: interleaved, all components, baseline */
+		case JPEG_MARKER_SOS: {	/* SOS: interleaved, all components, baseline */
 			unsigned int ns;
 
 			if (!sof || seg < 6 + 2 * h->nf)
@@ -234,7 +241,7 @@ static int hantro_jpeg_parse(const u8 *buf, size_t len, struct hantro_jpeg_hdr *
 	return -EINVAL;
 }
 
-/* Fill the HW configuration from the parsed header; -EINVAL for combinations the HW lacks */
+/* Fill the hardware mode from the parsed header; -EINVAL for what the HW lacks */
 static int hantro_jpeg_check(struct hantro_jpeg_hdr *h)
 {
 	unsigned int i;
@@ -256,7 +263,7 @@ static int hantro_jpeg_check(struct hantro_jpeg_hdr *h)
 	} else if (h->h[0] == 1 && h->v[0] == 1) {
 		h->mode = JPG_MODE_444;
 	} else if (h->h[0] == 4 && h->v[0] == 1) {
-		/* 32x8 MCUs: the HW wants a width multiple of 32 (vendor adds 16 otherwise) */
+		/* 32x8 MCUs: the hardware wants a width that is a multiple of 32 */
 		if (ALIGN(h->width, MB_DIM) & 0x1f)
 			return -EINVAL;
 		h->mode = JPG_MODE_411;
@@ -358,7 +365,7 @@ void hantro_jpeg_dec_exit(struct hantro_ctx *ctx)
 	t->cpu = NULL;
 }
 
-/* PP input format for the decoder's JPEG sampling (vendor ppapi.c, pipelined JPEG) */
+/* Post-processor input format for the JPEG sampling of the image */
 static void jpeg_pp_input(struct hantro_ctx *ctx, unsigned int mode)
 {
 	switch (mode) {
@@ -429,8 +436,8 @@ int hantro_g1_jpeg_dec_run(struct hantro_ctx *ctx)
 	if (!ret)
 		ret = hantro_jpeg_check(&hdr);
 	if (ret) {
-		vpu_err("JPEG: stream not supported (baseline interleaved 8 bit, 33..%u): ret %d payload %zu head %*ph\n",
-			JPG_MAX_DIM, ret, payload, (int)min_t(size_t, payload, 8), vaddr);
+		vpu_err("JPEG: stream not supported (baseline interleaved 8 bit, 33..%u)\n",
+			JPG_MAX_DIM);
 		return ret;
 	}
 	if (ALIGN(hdr.width, MB_DIM) != ctx->src_fmt.width ||
@@ -449,7 +456,7 @@ int hantro_g1_jpeg_dec_run(struct hantro_ctx *ctx)
 		(hdr.nf > 1 ? jpeg_pick(&hdr.dc[!hdr.td[0]], &std_dc[1], false, !hdr.td[0]) : NULL);
 
 	jpeg_pp_input(ctx, hdr.mode);
-	/* Picture size in MBs (vendor: 4:2:2 / 4:1:1 heights and 4:4:0 / 4:4:4 / 4:0:0 widths fill) */
+	/* Picture size in macroblocks */
 	mbw = ALIGN(hdr.width, MB_DIM) / MB_DIM;
 	mbh = ALIGN(hdr.height, MB_DIM) / MB_DIM;
 
@@ -469,7 +476,7 @@ int hantro_g1_jpeg_dec_run(struct hantro_ctx *ctx)
 	else
 		dc2[0] = dc2[1] = 0;
 
-	/* Registers the H.264 path leaves non-zero and the JPEG path does not set */
+	/* Clear the registers a previous H.264 job may have left set */
 	vdpu_write_relaxed(vpu, 0, G1_SWREG(9));
 	vdpu_write_relaxed(vpu, 0, G1_SWREG(10));
 	vdpu_write_relaxed(vpu, 0, G1_SWREG(11));
@@ -497,7 +504,10 @@ int hantro_g1_jpeg_dec_run(struct hantro_ctx *ctx)
 		JPG_CTRL2_MODE(hdr.mode) | JPG_CTRL2_STREAM_ALL;
 	if (hdr.restart)
 		ctrl2 |= JPG_CTRL2_SYNC_MARKER_E;
-	/* 8-pixel remainder: HW fills one block of zeros (width: 4:0:0/4:4:0/4:4:4, height: 4:2:2/4:1:1/4:4:4/4:0:0) */
+	/*
+	 * A remainder of 8 pixels or less in the last macroblock: the hardware fills one
+	 * block of zeros (width: 4:0:0, 4:4:0, 4:4:4; height: 4:2:2, 4:1:1, 4:4:4, 4:0:0).
+	 */
 	{
 		bool fr = (hdr.width & 0xf) && (hdr.width & 0xf) <= 8;
 		bool fd = (hdr.height & 0xf) && (hdr.height & 0xf) <= 8;
@@ -512,7 +522,7 @@ int hantro_g1_jpeg_dec_run(struct hantro_ctx *ctx)
 		else
 			vdpu_write_relaxed(vpu, JPG_CTRL4_SE(63), G1_REG_DEC_CTRL4);
 	}
-	/* HW luma table is always "table 1"; chroma picks table 1 or 2 by whether it equals the luma one */
+	/* The luma table is always table 1; chroma picks table 1 or 2 by equality with luma */
 	if (hdr.nf > 1) {
 		ctrl2 |= JPG_CTRL2_CB_AC_TAB(hdr.ta[1] != hdr.ta[0]) | JPG_CTRL2_CR_AC_TAB(hdr.ta[2] != hdr.ta[0]) |
 			 JPG_CTRL2_CB_DC_TAB(hdr.td[1] != hdr.td[0]) | JPG_CTRL2_CR_DC_TAB(hdr.td[2] != hdr.td[0]);
@@ -533,10 +543,11 @@ int hantro_g1_jpeg_dec_run(struct hantro_ctx *ctx)
 	/* swreg16-22: AC code counts (the second table's fields sit in the same words) */
 	for (i = 0; i < 7; i++)
 		vdpu_write_relaxed(vpu, ac1[i], JPG_REG_AC1_BASE + 4 * i);
-	vdpu_write_relaxed(vpu, dc1[0], G1_SWREG(23));
-	vdpu_write_relaxed(vpu, dc1[1], G1_SWREG(24));
-	vdpu_write_relaxed(vpu, dc2[0], G1_SWREG(25));
-	vdpu_write_relaxed(vpu, dc2[1], G1_SWREG(26));
+	/* swreg23-26: DC code counts */
+	vdpu_write_relaxed(vpu, dc1[0], JPG_REG_DC1_BASE);
+	vdpu_write_relaxed(vpu, dc1[1], JPG_REG_DC1_BASE + 4);
+	vdpu_write_relaxed(vpu, dc2[0], JPG_REG_DC1_BASE + 8);
+	vdpu_write_relaxed(vpu, dc2[1], JPG_REG_DC1_BASE + 12);
 	vdpu_write_relaxed(vpu, 0, G1_SWREG(27));
 	vdpu_write_relaxed(vpu, ctx->jpeg_dec.tables.dma, G1_REG_ADDR_QTABLE);
 

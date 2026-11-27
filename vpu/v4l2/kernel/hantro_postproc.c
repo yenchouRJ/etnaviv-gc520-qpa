@@ -45,28 +45,24 @@ static const struct hantro_postproc_regs hantro_g1_postproc_regs = {
 	.out_luma_base = {G1_REG_PP_OUT_LUMA_BASE, 0, 0xffffffff},
 	.out_chroma_base = {G1_REG_PP_OUT_CHROMA_BASE, 0, 0xffffffff},
 	.input_width = {G1_REG_PP_INPUT_SIZE, 0, 0x1ff},
-	/* swreg72 bits 16:9: 8 bits (bit 17 unused); overflow goes to input_height_ext */
 	.input_height = {G1_REG_PP_INPUT_SIZE, 9, 0xff},
 	.output_width = {G1_REG_PP_CONTROL, 4, 0x7ff},
 	.output_height = {G1_REG_PP_CONTROL, 15, 0x7ff},
 	.input_fmt = {G1_REG_PP_CONTROL, 29, 0x7},
-	/* swreg86 bits 31:29: input format extension (4:4:4 = 0, 4:1:1 = 1 with input_fmt 7) */
-	.input_fmt_es = {G1_SWREG(86), 29, 0x7},
+	/* Input format extension: 4:4:4 = 0, 4:1:1 = 1 with input_fmt 7 */
+	.input_fmt_es = {G1_REG_PP_INPUT_FMT_EXT, 29, 0x7},
 	.output_fmt = {G1_REG_PP_CONTROL, 26, 0x7},
 	.orig_width = {G1_REG_PP_MASK1_ORIG_WIDTH, 23, 0x1ff},
-	/* swreg92 bits 12:0: 13 bits so a 4096 wide output fits (mainline: 0xfff) */
 	.display_width = {G1_REG_PP_DISPLAY_WIDTH_IN_EXT, 0, 0x1fff},
 	.input_width_ext = {G1_REG_PP_DISPLAY_WIDTH_IN_EXT, 26, 0x7},
-	/* input crop origin: vendor table 8170table.h (STARTX swreg71 [29:21], STARTY swreg72 [31:24]) */
 	.crop_startx = {G1_REG_PP_COLOR_CONVERSION1, 21, 0x1ff},
 	.crop_starty = {G1_REG_PP_INPUT_SIZE, 24, 0xff},
 	.crop_startx_ext = {G1_REG_PP_DISPLAY_WIDTH_IN_EXT, 20, 0x7},
 	.crop_starty_ext = {G1_REG_PP_DISPLAY_WIDTH_IN_EXT, 23, 0x7},
-	/* swreg85 bit 1 / bit 0: right / bottom crop not a multiple of 16 */
+	/* Right / bottom crop is not a multiple of 16 */
 	.crop8_r_e = {G1_REG_PP_CONTROL, 1, 0x1},
 	.crop8_d_e = {G1_REG_PP_CONTROL, 0, 0x1},
 	.input_height_ext = {G1_REG_PP_DISPLAY_WIDTH_IN_EXT, 29, 0x7},
-	/* output size bits 12:11 (swreg70 / swreg71 bits 31:30) */
 	.output_height_ext = {G1_REG_PP_COLOR_CONVERSION0, 30, 0x3},
 	.output_width_ext = {G1_REG_PP_COLOR_CONVERSION1, 30, 0x3},
 	.hor_scale_mode = {G1_REG_PP_SCALING1, 25, 0x3},
@@ -76,7 +72,7 @@ static const struct hantro_postproc_regs hantro_g1_postproc_regs = {
 	.wscale_invra = {G1_REG_PP_SCALING2, 16, 0xffff},
 	.hscale_invra = {G1_REG_PP_SCALING2, 0, 0xffff},
 	.out_swap16 = {G1_REG_PP_CONTROL, 2, 0x1},
-	.rgb_pix_in32 = {G1_REG_PP_SCALING0, 28, 0x1},
+	.out_rgb16 = {G1_REG_PP_SCALING0, 28, 0x1},
 	.ycbcr_range = {G1_REG_PP_SCALING0, 29, 0x1},
 	.rgb_r_padd = {G1_REG_PP_SCALING0, 23, 0x1f},
 	.rgb_g_padd = {G1_REG_PP_SCALING0, 18, 0x1f},
@@ -97,9 +93,22 @@ static const struct hantro_postproc_regs hantro_g1_postproc_regs = {
 	.coeff_e = {G1_REG_PP_COLOR_CONVERSION1, 0, 0x3ff},
 };
 
+/* Streams with this many lines or more are taken as BT.709 for the RGB conversion */
+#define PP_RGB_BT709_MIN_HEIGHT	720
+
 #define PP_SCALE_OFF	0
 #define PP_SCALE_UP	1
 #define PP_SCALE_DOWN	2
+
+/* Output size limits of the G1 scaler */
+#define PP_OUT_MIN		16U
+#define PP_OUT_MAX		4096
+#define PP_OUT_STEP_W		8
+#define PP_OUT_STEP_H		2
+#define PP_UPSCALE_MAX		3	/* the height allows 3x - 2 */
+
+#define PP_OUT_MAX_W(sw)	min_t(u32, PP_OUT_MAX, PP_UPSCALE_MAX * (sw))
+#define PP_OUT_MAX_H(sh)	min_t(u32, PP_OUT_MAX, PP_UPSCALE_MAX * (sh) - 2)
 
 bool hantro_postproc_forced(const struct hantro_ctx *ctx)
 {
@@ -109,13 +118,26 @@ bool hantro_postproc_forced(const struct hantro_ctx *ctx)
 }
 
 /*
- * Validate a requested CAPTURE size against the PP scaler limits (HW Integration Guide
- * 2.3 / vendor ppinternal.c): width step 8, height step 2, 16..4096, up-scale at most 3x
- * (3x - 2 for the height), no up-scale on one axis together with a down-scale on the
- * other.  Returns true when the PP has to scale; false (size reset to the coded size) when
- * the request equals the coded size, e.g. the visible 1080 of a coded 1088.  pp_only (the
- * CAPTURE format exists only through the PP, e.g. RGB) keeps such a request and always
- * reports true.
+ * True when the application set a visible size (OUTPUT crop) that lies in the
+ * last macroblocks of the given coded size.
+ */
+bool hantro_postproc_crop_valid(const struct hantro_ctx *ctx, u32 coded_w, u32 coded_h)
+{
+	return ctx->crop_w && ctx->crop_h &&
+		   ALIGN(ctx->crop_w, MB_DIM) == coded_w &&
+		   ALIGN(ctx->crop_h, MB_DIM) == coded_h;
+}
+
+/*
+ * Validate a requested CAPTURE size against the PP scaler limits: width step 8,
+ * height step 2, 16..4096, up-scale at most 3x (3x - 2 for the height), and no
+ * up-scale on one axis together with a down-scale on the other. Returns true
+ * when the PP has to scale; false (size reset to the coded size) when the
+ * request equals the coded size, e.g. the visible 1080 of a coded 1088. pp_only
+ * (the CAPTURE format exists only through the PP, e.g. RGB) keeps such a
+ * request and always reports true. mix_rule applies the rule against mixed
+ * up/down scaling; S_FMT does not, because a letterbox buffer is bigger than
+ * its picture, while COMPOSE and STREAMON do.
  */
 bool hantro_postproc_try_size(const struct hantro_ctx *ctx, u32 *width, u32 *height,
 			      bool pp_only, bool mix_rule)
@@ -124,9 +146,8 @@ bool hantro_postproc_try_size(const struct hantro_ctx *ctx, u32 *width, u32 *hei
 	u32 vw = sw, vh = sh;
 	u32 w = *width, h = *height;
 
-	/* The scaler reads the visible part of the picture when the SPS crops it */
-	if (ctx->crop_w && ctx->crop_h && ALIGN(ctx->crop_w, MB_DIM) == sw &&
-	    ALIGN(ctx->crop_h, MB_DIM) == sh) {
+	/* The scaler reads the visible part of the picture when it is cropped */
+	if (hantro_postproc_crop_valid(ctx, sw, sh)) {
 		vw = ctx->crop_w;
 		vh = ctx->crop_h;
 	}
@@ -137,10 +158,10 @@ bool hantro_postproc_try_size(const struct hantro_ctx *ctx, u32 *width, u32 *hei
 		return false;
 	}
 
-	w = ALIGN(clamp(w, 16U, min(4096U, 3 * vw)), 8);
-	h = ALIGN(clamp(h, 16U, min(4096U, 3 * vh - 2)), 2);
-	w = min(w, min(4096U, 3 * vw) & ~7U);
-	h = min(h, min(4096U, 3 * vh - 2) & ~1U);
+	w = ALIGN(clamp(w, PP_OUT_MIN, PP_OUT_MAX_W(vw)), PP_OUT_STEP_W);
+	h = ALIGN(clamp(h, PP_OUT_MIN, PP_OUT_MAX_H(vh)), PP_OUT_STEP_H);
+	w = min(w, round_down(PP_OUT_MAX_W(vw), PP_OUT_STEP_W));
+	h = min(h, round_down(PP_OUT_MAX_H(vh), PP_OUT_STEP_H));
 
 	/* Mixed up/down scaling is not possible: the up-scaled axis stays at the source size */
 	if (mix_rule && w > vw && h < vh)
@@ -151,21 +172,6 @@ bool hantro_postproc_try_size(const struct hantro_ctx *ctx, u32 *width, u32 *hei
 	*width = w;
 	*height = h;
 	return pp_only || w != sw || h != sh;
-}
-
-/*
- * The scaled rectangle (COMPOSE, default the whole buffer) must scale both axes the same way.
- * S_FMT does not enforce it (a letterbox buffer is bigger than its picture); STREAMON does.
- */
-bool hantro_postproc_scale_ok(const struct hantro_ctx *ctx)
-{
-	struct v4l2_rect r;
-	u32 vw = ctx->crop_w ?: ctx->src_fmt.width, vh = ctx->crop_h ?: ctx->src_fmt.height;
-
-	if (!ctx->need_postproc)
-		return true;
-	hantro_postproc_compose(ctx, &r);
-	return !((r.width > vw && r.height < vh) || (r.height > vh && r.width < vw));
 }
 
 /* Rectangle of the CAPTURE buffer that receives the scaled picture (default: all of it) */
@@ -181,17 +187,28 @@ void hantro_postproc_compose(const struct hantro_ctx *ctx, struct v4l2_rect *r)
 	r->height = ctx->dst_fmt.height;
 }
 
+/* The scaled rectangle must not scale one axis up and the other one down */
+bool hantro_postproc_scale_ok(const struct hantro_ctx *ctx)
+{
+	struct v4l2_rect r;
+	u32 vw = ctx->crop_w ?: ctx->src_fmt.width, vh = ctx->crop_h ?: ctx->src_fmt.height;
+
+	if (!ctx->need_postproc)
+		return true;
+	hantro_postproc_compose(ctx, &r);
+	return !((r.width > vw && r.height < vh) || (r.height > vh && r.width < vw));
+}
+
 /*
- * PP input crop: true (and the cropped size) when the PP scales a picture whose SPS crop
- * is usable.  Without scaling the whole coded picture is passed through.
+ * PP input crop: true (and the cropped size) when the PP scales a picture whose
+ * visible size is set. Without scaling the whole coded picture is passed through.
  */
 bool hantro_postproc_crop(const struct hantro_ctx *ctx, u32 *w, u32 *h)
 {
 	*w = ctx->ref_fmt.width;
 	*h = ctx->ref_fmt.height;
 
-	if (!ctx->crop_w || !ctx->crop_h ||
-	    ALIGN(ctx->crop_w, MB_DIM) != *w || ALIGN(ctx->crop_h, MB_DIM) != *h ||
+	if (!hantro_postproc_crop_valid(ctx, *w, *h) ||
 	    (ctx->dst_fmt.width == *w && ctx->dst_fmt.height == *h && !ctx->compose.width))
 		return false;
 
@@ -212,7 +229,7 @@ static void hantro_postproc_g1_scale(struct hantro_ctx *ctx)
 	oh = c.height;
 	hantro_postproc_crop(ctx, &iw, &ih);
 
-	/* Ratios as in the vendor PP driver (ppinternal.c), 16-bit fixed point */
+	/* Scale ratios in 16-bit fixed point */
 	if (iw < ow) {
 		HANTRO_PP_REG_WRITE(vpu, hor_scale_mode, PP_SCALE_UP);
 		HANTRO_PP_REG_WRITE(vpu, scale_wratio, ((ow - 1) << 16) / (iw - 1));
@@ -244,7 +261,7 @@ static void hantro_postproc_g1_crop(struct hantro_ctx *ctx)
 	u32 w, h;
 	bool crop = hantro_postproc_crop(ctx, &w, &h);
 
-	/* Input size in MBs is the cropped one; the crop origin is always 0 */
+	/* The input size in macroblocks is the cropped one; the crop origin is always 0 */
 	HANTRO_PP_REG_WRITE(vpu, input_width, MB_WIDTH(w));
 	HANTRO_PP_REG_WRITE(vpu, input_height, MB_HEIGHT(h));
 	HANTRO_PP_REG_WRITE(vpu, input_width_ext, MB_WIDTH(w) >> 9);
@@ -264,12 +281,12 @@ static int hantro_postproc_g1_enum_framesizes(struct hantro_ctx *ctx,
 		return -EINVAL;
 
 	fsize->type = V4L2_FRMSIZE_TYPE_STEPWISE;
-	fsize->stepwise.min_width = 16;
-	fsize->stepwise.min_height = 16;
-	fsize->stepwise.max_width = min(4096U, 3 * (ctx->crop_w ?: ctx->src_fmt.width));
-	fsize->stepwise.max_height = min(4096U, 3 * (ctx->crop_h ?: ctx->src_fmt.height) - 2);
-	fsize->stepwise.step_width = 8;
-	fsize->stepwise.step_height = 2;
+	fsize->stepwise.min_width = PP_OUT_MIN;
+	fsize->stepwise.min_height = PP_OUT_MIN;
+	fsize->stepwise.max_width = PP_OUT_MAX_W(ctx->crop_w ?: ctx->src_fmt.width);
+	fsize->stepwise.max_height = PP_OUT_MAX_H(ctx->crop_h ?: ctx->src_fmt.height);
+	fsize->stepwise.step_width = PP_OUT_STEP_W;
+	fsize->stepwise.step_height = PP_OUT_STEP_H;
 
 	return 0;
 }
@@ -292,10 +309,10 @@ bool hantro_postproc_is_rgb(u32 fourcc)
 }
 
 /*
- * RGB output: channel masks/pad positions (vendor PPSetRgbBitmask) and the YCbCr to RGB
- * matrix (vendor PPSetRgbTransformCoeffs, ppapi.c tables). Matrix and range follow the
- * CAPTURE colorimetry: BT.709 only when ycbcr_enc/colorspace say so, full range only when
- * quantization/colorspace say so (default: BT.601 limited, BT.709 for HD video).
+ * RGB output: channel masks and pad positions, and the YCbCr to RGB matrix.
+ * Matrix and range follow the CAPTURE colorimetry: BT.709 only when
+ * ycbcr_enc/colorspace say so, full range only when quantization says so or
+ * for a JPEG stream (default: BT.601 limited, BT.709 for HD video).
  */
 static void hantro_postproc_g1_rgb(struct hantro_ctx *ctx, bool rgb16)
 {
@@ -307,14 +324,14 @@ static void hantro_postproc_g1_rgb(struct hantro_ctx *ctx, bool rgb16)
 
 	if (enc == V4L2_YCBCR_ENC_DEFAULT)
 		/*
-		 * Colorspace JPEG on a video stream is the reset default, i.e. userspace did
-		 * not describe the stream (stateless gst does not): use the usual heuristic,
-		 * HD (>= 720 lines) is BT.709, SD is BT.601.
+		 * The JPEG colorspace on a video stream is the reset default, meaning
+		 * userspace did not describe the stream: assume BT.709 for HD (720 lines
+		 * or more) and BT.601 for SD.
 		 */
 		bt709 = f->colorspace == V4L2_COLORSPACE_REC709 ||
 			(f->colorspace == V4L2_COLORSPACE_JPEG &&
 			 ctx->vpu_src_fmt->fourcc != V4L2_PIX_FMT_JPEG &&
-			 ctx->src_fmt.height >= 720);
+			 ctx->src_fmt.height >= PP_RGB_BT709_MIN_HEIGHT);
 	else
 		bt709 = enc == V4L2_YCBCR_ENC_709;
 	if (quant == V4L2_QUANTIZATION_DEFAULT)
@@ -334,8 +351,8 @@ static void hantro_postproc_g1_rgb(struct hantro_ctx *ctx, bool rgb16)
 	}
 
 	HANTRO_PP_REG_WRITE(vpu, ycbcr_range, full);
-	HANTRO_PP_REG_WRITE(vpu, rgb_pix_in32, rgb16);
-	/* No contrast, brightness or saturation adjustment (saturation 64 = x1) */
+	HANTRO_PP_REG_WRITE(vpu, out_rgb16, rgb16);
+	/* No contrast, brightness or saturation adjustment */
 	HANTRO_PP_REG_WRITE(vpu, contrast_thr1, 55);
 	HANTRO_PP_REG_WRITE(vpu, contrast_thr2, 165);
 	HANTRO_PP_REG_WRITE(vpu, contrast_off1, 0);
@@ -348,7 +365,7 @@ static void hantro_postproc_g1_rgb(struct hantro_ctx *ctx, bool rgb16)
 	HANTRO_PP_REG_WRITE(vpu, coeff_e, e);
 	HANTRO_PP_REG_WRITE(vpu, coeff_f, 0);
 
-	if (rgb16) {		/* RGB565: V4L2 R in the top 5 bits of the 16-bit word */
+	if (rgb16) {		/* RGB565: R in the top 5 bits of the 16-bit word */
 		HANTRO_PP_REG_WRITE(vpu, r_mask, 0xf800f800);
 		HANTRO_PP_REG_WRITE(vpu, g_mask, 0x07e007e0);
 		HANTRO_PP_REG_WRITE(vpu, b_mask, 0x001f001f);
@@ -365,14 +382,42 @@ static void hantro_postproc_g1_rgb(struct hantro_ctx *ctx, bool rgb16)
 	}
 }
 
+/*
+ * Picture in picture: the output base moves to the COMPOSE origin while the
+ * line stride stays the buffer width. The NV12 chroma plane follows the luma
+ * plane of the whole buffer.
+ */
+static void hantro_postproc_pip_base(const struct hantro_ctx *ctx,
+				     const struct v4l2_rect *r,
+				     dma_addr_t *luma, dma_addr_t *chroma)
+{
+	u32 bpl = ctx->dst_fmt.plane_fmt[0].bytesperline;
+	u32 bpp;
+
+	switch (ctx->vpu_dst_fmt->fourcc) {
+	case V4L2_PIX_FMT_XRGB32:
+		bpp = 4;
+		break;
+	case V4L2_PIX_FMT_RGB565:
+	case V4L2_PIX_FMT_YUYV:
+		bpp = 2;
+		break;
+	default:
+		bpp = 1;
+		break;
+	}
+
+	*chroma = *luma + bpl * ctx->dst_fmt.height + (r->top / 2) * bpl + r->left;
+	*luma += r->top * bpl + r->left * bpp;
+}
+
 static void hantro_postproc_g1_enable(struct hantro_ctx *ctx)
 {
 	struct hantro_dev *vpu = ctx->dev;
 	struct vb2_v4l2_buffer *dst_buf;
 	u32 src_pp_fmt, dst_pp_fmt;
-	dma_addr_t dst_dma;
+	dma_addr_t dst_dma, chroma_dma;
 	struct v4l2_rect cr;
-	u32 bpl = ctx->dst_fmt.plane_fmt[0].bytesperline, bpp;
 
 	/* Turn on pipeline mode. Must be done first. */
 	HANTRO_PP_REG_WRITE(vpu, pipeline_en, 0x1);
@@ -402,29 +447,11 @@ static void hantro_postproc_g1_enable(struct hantro_ctx *ctx)
 	dst_buf = v4l2_m2m_next_dst_buf(ctx->fh.m2m_ctx);
 	dst_dma = vb2_dma_contig_plane_dma_addr(&dst_buf->vb2_buf, 0);
 	hantro_postproc_compose(ctx, &cr);
-	/* Picture in picture: the output base moves to the COMPOSE origin, the line stride stays */
-	switch (ctx->vpu_dst_fmt->fourcc) {
-	case V4L2_PIX_FMT_XRGB32:
-		bpp = 4;
-		break;
-	case V4L2_PIX_FMT_RGB565:
-	case V4L2_PIX_FMT_YUYV:
-		bpp = 2;
-		break;
-	default:
-		bpp = 1;
-		break;
-	}
-	{
-		dma_addr_t chroma = dst_dma + bpl * ctx->dst_fmt.height + (cr.top / 2) * bpl + cr.left;
-
-		dst_dma += cr.top * bpl + cr.left * bpp;
-		HANTRO_PP_REG_WRITE(vpu, out_chroma_base, chroma);
-	}
+	hantro_postproc_pip_base(ctx, &cr, &dst_dma, &chroma_dma);
 
 	HANTRO_PP_REG_WRITE(vpu, clk_gate, 0x1);
 	if (hantro_postproc_is_rgb(ctx->vpu_dst_fmt->fourcc)) {
-		/* Vendor ppcfg.h: RGB32/RGB16 outputs are big endian with 32-bit word swap */
+		/* RGB outputs are big endian with a 32-bit word swap */
 		bool rgb16 = ctx->vpu_dst_fmt->fourcc == V4L2_PIX_FMT_RGB565;
 
 		HANTRO_PP_REG_WRITE(vpu, out_endian, 0x0);
@@ -438,9 +465,11 @@ static void hantro_postproc_g1_enable(struct hantro_ctx *ctx)
 	}
 	HANTRO_PP_REG_WRITE(vpu, max_burst, 16);
 	HANTRO_PP_REG_WRITE(vpu, out_luma_base, dst_dma);
-	/* The PP input is the decoded (reference) picture, not the output. */
+	if (ctx->vpu_dst_fmt->fourcc == V4L2_PIX_FMT_NV12)
+		HANTRO_PP_REG_WRITE(vpu, out_chroma_base, chroma_dma);
 	HANTRO_PP_REG_WRITE(vpu, input_fmt, src_pp_fmt);
-	HANTRO_PP_REG_WRITE(vpu, input_fmt_es, hantro_is_jpeg_dec(ctx) ? ctx->jpeg_dec.pp_in_es : 0);
+	HANTRO_PP_REG_WRITE(vpu, input_fmt_es,
+			    hantro_is_jpeg_dec(ctx) ? ctx->jpeg_dec.pp_in_es : 0);
 	HANTRO_PP_REG_WRITE(vpu, output_fmt, dst_pp_fmt);
 	HANTRO_PP_REG_WRITE(vpu, output_width, cr.width);
 	HANTRO_PP_REG_WRITE(vpu, output_height, cr.height);
@@ -450,11 +479,6 @@ static void hantro_postproc_g1_enable(struct hantro_ctx *ctx)
 	hantro_postproc_g1_crop(ctx);
 	HANTRO_PP_REG_WRITE(vpu, orig_width, MB_WIDTH(ctx->ref_fmt.width));
 	HANTRO_PP_REG_WRITE(vpu, display_width, ctx->dst_fmt.width);
-	/*
-	 * Height extension is MBs >> 8 (8-bit field in swreg72). The 6.18
-	 * code has MB_HEIGHT(h >> 8), which yields 1 for any normal height.
-	 * Input size and crop are written by hantro_postproc_g1_crop().
-	 */
 }
 
 static int down_scale_factor(struct hantro_ctx *ctx)

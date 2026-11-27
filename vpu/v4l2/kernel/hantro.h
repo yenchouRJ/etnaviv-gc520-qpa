@@ -80,7 +80,7 @@ struct hantro_irq {
  * @late_postproc:		postproc must be set up at the end of the job
  * @pp_scaler:			post-processor can scale (CAPTURE size may differ from the coded size)
  * @force_postproc:		optional, if it points to a true value every
- *				decoder context uses the post-processor (test aid)
+ *				decoder context uses the post-processor (debug aid)
  */
 struct hantro_variant {
 	unsigned int enc_offset;
@@ -353,7 +353,7 @@ struct hantro_postproc_regs {
 	struct hantro_reg hscale_invra;
 	/* RGB output: pixel size, pad positions, channel masks, YCbCr range and matrix */
 	struct hantro_reg out_swap16;
-	struct hantro_reg rgb_pix_in32, ycbcr_range;
+	struct hantro_reg out_rgb16, ycbcr_range;
 	struct hantro_reg rgb_r_padd, rgb_g_padd, rgb_b_padd;
 	struct hantro_reg r_mask, g_mask, b_mask;
 	struct hantro_reg contrast_thr1, contrast_thr2, contrast_off1, contrast_off2;
@@ -534,6 +534,7 @@ void hantro_postproc_enable(struct hantro_ctx *ctx);
 int hantro_postproc_init(struct hantro_ctx *ctx);
 void hantro_postproc_free(struct hantro_ctx *ctx);
 bool hantro_postproc_forced(const struct hantro_ctx *ctx);
+bool hantro_postproc_crop_valid(const struct hantro_ctx *ctx, u32 coded_w, u32 coded_h);
 void hantro_postproc_compose(const struct hantro_ctx *ctx, struct v4l2_rect *r);
 bool hantro_postproc_crop(const struct hantro_ctx *ctx, u32 *w, u32 *h);
 bool hantro_postproc_scale_ok(const struct hantro_ctx *ctx);

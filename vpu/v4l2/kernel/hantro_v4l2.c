@@ -33,6 +33,29 @@
 static int hantro_set_fmt_out(struct hantro_ctx *ctx,
 			      struct v4l2_pix_format_mplane *pix_mp,
 			      bool need_postproc);
+/*
+ * Set or clear (NULL) the letterbox rectangle. Painting the borders needs a
+ * kernel mapping of the CAPTURE buffers, so only a letterboxed queue gets one.
+ * The caller makes sure no buffers are allocated yet.
+ */
+static void hantro_set_compose(struct hantro_ctx *ctx, const struct v4l2_rect *r)
+{
+	struct vb2_queue *vq = v4l2_m2m_get_dst_vq(ctx->fh.m2m_ctx);
+
+	if (r)
+		ctx->compose = *r;
+	else
+		ctx->compose.width = ctx->compose.height = 0;
+
+	/* An encoder always needs the mapping of its CAPTURE queue */
+	if (ctx->is_encoder)
+		return;
+	if (r)
+		vq->dma_attrs &= ~DMA_ATTR_NO_KERNEL_MAPPING;
+	else
+		vq->dma_attrs |= DMA_ATTR_NO_KERNEL_MAPPING;
+}
+
 static int hantro_set_fmt_cap(struct hantro_ctx *ctx,
 			      struct v4l2_pix_format_mplane *pix_mp);
 
@@ -698,8 +721,7 @@ static int hantro_set_fmt_cap(struct hantro_ctx *ctx,
 
 	ctx->vpu_dst_fmt = hantro_find_format(ctx, pix_mp->pixelformat);
 	ctx->dst_fmt = *pix_mp;
-	ctx->compose.width = 0;
-	ctx->compose.height = 0;
+	hantro_set_compose(ctx, NULL);
 	ret = hantro_set_reference_frames_format(ctx);
 	if (ret)
 		return ret;
@@ -866,10 +888,9 @@ static int vidioc_s_selection(struct file *file, void *priv,
 		rect->width = w;
 		rect->height = h;
 		if (!rect->left && !rect->top && w == ctx->dst_fmt.width && h == ctx->dst_fmt.height) {
-			ctx->compose.width = 0;
-			ctx->compose.height = 0;
+			hantro_set_compose(ctx, NULL);
 		} else {
-			ctx->compose = *rect;
+			hantro_set_compose(ctx, rect);
 			ctx->need_postproc = true;
 		}
 		return 0;

@@ -187,7 +187,7 @@ static void device_run(void *priv)
 	v4l2_m2m_buf_copy_metadata(src, dst, true);
 
 	if (ctx->codec_ops->run(ctx))
-		goto err_cancel_job;
+		hantro_job_finish(ctx->dev, ctx, VB2_BUF_STATE_ERROR);
 
 	return;
 
@@ -235,10 +235,10 @@ queue_init(void *priv, struct vb2_queue *src_vq, struct vb2_queue *dst_vq)
 	dst_vq->dma_attrs = DMA_ATTR_ALLOC_SINGLE_PAGES;
 	/*
 	 * The Kernel needs access to the JPEG destination buffer for the
-	 * JPEG encoder to fill in the JPEG headers.
+	 * JPEG encoder to fill in the JPEG headers. A decoder queue gets a
+	 * mapping only when letterbox is set (hantro_set_compose()).
 	 */
-	/* The PP scaler decoder also needs it to paint letterbox borders (hantro_buf_init) */
-	if (!ctx->is_encoder && !ctx->dev->variant->pp_scaler)
+	if (!ctx->is_encoder)
 		dst_vq->dma_attrs |= DMA_ATTR_NO_KERNEL_MAPPING;
 
 	dst_vq->type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
