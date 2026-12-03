@@ -2,7 +2,7 @@
 # On the board: ./run_rgb.sh [videodir]   decodes through the PP to RGB (T7), raw frames to $OUT.
 # Then on the host: ./cmp_rgb.sh <outdir> <videodir>
 # Needs ma35d1_force_pp=0, the patched v4l2codecs plugin (RGB entries in gstv4l2format.c) and
-# the kernel with RGB CAPTURE formats. FMT: BGRx (V4L2 XRGB32) or RGB16 (V4L2 RGB565).
+# the kernel with RGB CAPTURE formats. FMT: BGRx (V4L2 XBGR32) or RGB16 (V4L2 RGB565).
 D=${1:-/mnt/vc8k/videos}
 OUT=${OUT:-/mnt/vc8k/out/rgb}; mkdir -p $OUT
 TMO=${TMO:-120}

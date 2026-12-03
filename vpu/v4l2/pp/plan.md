@@ -24,7 +24,7 @@ Status: T1 (PP refactor backport) and T2 (PP forced on at 1:1) are done and veri
 | P11 Qt still images | **Out of scope:** `QImage` JPEG stays on the CPU (libjpeg-turbo through Qt's `qjpeg` plugin); enable `BR2_PACKAGE_QT5BASE_JPEG` (currently off, so Qt cannot load JPEG at all). "No CPU fallback" applies to video/camera streams (GStreamer/V4L2). A later `QImageIOHandler` using T9/T10 is possible without driver changes |
 | P12 Pass criterion | Two layers: (1) PP on at 1:1 (NV12 to NV12, same size) gives md5 identical to the existing S1-S6 references; (2) scaled output vs ffmpeg scaled reference of the same frames: PSNR-Y >= 30 dB and SSIM >= 0.95 on every frame, no missing frames, plus a visual check on the panel. A vendor-stack golden md5 is a one-off cross-check only if numbers look wrong |
 
-| P13 RGB output | PP RGB output as a second CAPTURE format next to NV12: **XRGB8888 (`V4L2_PIX_FMT_XRGB32`) and RGB565 (`V4L2_PIX_FMT_RGB565`)** first; ARGB4444/alpha only if needed. NV12 stays the default and wins in memory (3.1 MB vs 8.3 MB at 1080p) and bandwidth, so RGB exists for JPEG and display cases that need it. Verified through H.264 because the PP is shared. YCbCr to RGB matrix and range follow the CAPTURE `colorspace`/`ycbcr_enc`/`quantization` (H.264: from VUI, default BT.601/limited; JPEG: BT.601/full) |
+| P13 RGB output | PP RGB output as a second CAPTURE format next to NV12: **XRGB8888 in DRM terms, `V4L2_PIX_FMT_XBGR32` (`XR24`, bytes B G R X) and RGB565 (`V4L2_PIX_FMT_RGB565`)** first; ARGB4444/alpha only if needed. NV12 stays the default and wins in memory (3.1 MB vs 8.3 MB at 1080p) and bandwidth, so RGB exists for JPEG and display cases that need it. Verified through H.264 because the PP is shared. YCbCr to RGB matrix and range follow the CAPTURE `colorspace`/`ycbcr_enc`/`quantization` (H.264: from VUI, default BT.601/limited; JPEG: BT.601/full) |
 | P14 Rotation | Not in scope: unavailable in combined mode for JPEG, and not needed |
 
 ## 2. Why the memory goes up in phase (a)
@@ -116,7 +116,7 @@ roughly 245k MB/s. Measure on the board; unclocked 1080p decode is about 28 fps 
 
 ## 4. Kernel–userspace contract
 
-- CAPTURE formats: NV12 (default); with T7 also XRGB32 and RGB565 (PP always on for these). When the PP is needed (`S_FMT` CAPTURE size != coded size),
+- CAPTURE formats: NV12 (default); with T7 also XBGR32 and RGB565 (PP always on for these). When the PP is needed (`S_FMT` CAPTURE size != coded size),
   `ctx->need_postproc = true`; the decoder writes `ref_fmt` (coded size) into `dec_q[]` and the
   PP writes `dst_fmt` into the CAPTURE buffer.
 - `VIDIOC_ENUM_FRAMESIZES` on CAPTURE (NV12): one `V4L2_FRMSIZE_TYPE_STEPWISE` entry,
@@ -227,12 +227,12 @@ roughly 245k MB/s. Measure on the board; unclocked 1080p decode is about 28 fps 
 Order: before JPEG, because JPEG needs RGB and this is testable with the existing H.264 path.
 - Driver: PP output format registers (RGB mode, 32/16 bit, channel masks, endian/swap),
   YCbCr to RGB matrix and range registers (vendor `PPSetRgbBitmask`, `PPSetRgbTransformCoeffs`);
-  CAPTURE ENUM_FMT lists NV12, XRGB32, RGB565; sizeimage = bytesperline x height; RGB forces PP on;
+  CAPTURE ENUM_FMT lists NV12, XBGR32, RGB565; sizeimage = bytesperline x height; RGB forces PP on;
   `colorspace`/`ycbcr_enc`/`quantization` reported and honoured (H.264 limited range BT.601 by default).
 - gst: `v4l2codecs` already negotiates the CAPTURE format from downstream caps; check that
   `video/x-raw,format=BGRx` and `RGB16` work with the capsfilter and `waylandsink`.
 - Pass: `run_scale.sh`-style cases (1:1 and scaled, 1080p to 1024x600 and 720p to 1024x600 up)
-  with XRGB32 and RGB565; host compare against ffmpeg `scale` + `format=bgr0`/`rgb565le` with the
+  with XBGR32 and RGB565; host compare against ffmpeg `scale` + `format=bgr0`/`rgb565le` with the
   same matrix/range: PSNR >= 35 dB (HW vs software rounding, to be confirmed), exact frame
   count, correct channel order (red/blue not swapped: test with a colour bar stream).
   S1-S6 and the NV12 scaled cases still pass; panel plane check (`XR24`/`RG16` scan out on the overlay).
@@ -247,7 +247,7 @@ Order: before JPEG, because JPEG needs RGB and this is testable with the existin
 - Bug found: the CAPTURE reset colorspace is JPEG, which selected full range for H.264. Full range
   now only for a JPEG stream or explicit `quantization=FULL`; BT.709 only if `ycbcr_enc`/colorspace
   say so. gst does not pass colorimetry yet (always BT.601 limited).
-- CMA: 1080p to 1920x1080 XRGB32 needs about 137 MB (11 x 8.3 + 40 + 6) and fails with ENOMEM at
+- CMA: 1080p to 1920x1080 XBGR32 needs about 137 MB (11 x 8.3 + 40 + 6) and fails with ENOMEM at
   120 MB (expected, P13 cost; RGB565 1080p fits). Use NV12 at 1080p; T6 would cut about 40 MB.
 
 ### T8 — Letterbox via PiP and `COMPOSE` (P8) — DONE
@@ -291,7 +291,7 @@ Order: before JPEG, because JPEG needs RGB and this is testable with the existin
   sampling, output NV12 or RGB (T7) with scaling/crop/COMPOSE (T3, T8). **No internal full-size
   buffer** (guide 4.7.6: frame buffer not required in pipelined mode; check that the decoder still
   needs a dummy output address). Rotation is not available.
-- T9d V4L2 contract: OUTPUT `V4L2_PIX_FMT_JPEG` (one image per buffer), CAPTURE NV12/XRGB32/RGB565,
+- T9d V4L2 contract: OUTPUT `V4L2_PIX_FMT_JPEG` (one image per buffer), CAPTURE NV12/XBGR32/RGB565,
   size from the first OUTPUT header; `V4L2_EVENT_SOURCE_CHANGE` sequence like `mxc-jpeg`, so the
   stock stateful `v4l2jpegdec` can drive it (R4). JFIF colour space reported (BT.601, full range).
 - Tests (host: `cjpeg`/ffmpeg to produce baseline JPEGs, a set per sampling, with restart markers,
@@ -317,7 +317,7 @@ Order: before JPEG, because JPEG needs RGB and this is testable with the existin
   Kconfig dependency); OUTPUT `V4L2_PIX_FMT_JPEG` (step 16, 33..4096), visible size = size asked in
   `S_FMT` (crop, 8-pixel PP granularity) like the stateless H.264 path, header checked against the
   OUTPUT format at job time (mismatch/unsupported -> buffer error, no HW access, no hang);
-  CAPTURE NV12/XRGB32/RGB565 via the PP always (combined mode, decoder output disabled, no internal
+  CAPTURE NV12/XBGR32/RGB565 via the PP always (combined mode, decoder output disabled, no internal
   pictures); OUTPUT queue gets a kernel mapping when the variant has the JPEG decoder; PP output limit
   4096 (>4096 JPEGs and `SOURCE_CHANGE` for stateful users come with T10). 4:1:1 only when the width
   rounds to a multiple of 32; missing DHT -> standard tables.
@@ -369,7 +369,7 @@ Order: before JPEG, because JPEG needs RGB and this is testable with the existin
   (2) `negotiate`: do not fixate the downstream query to the native size, fixate the chosen caps towards
   the native size, `S_FMT` the CAPTURE queue to them (the driver scales / converts in the PP) and re-acquire.
   Same idea as the H.264 `v4l2codecs` patch. Install as `package/gstreamer1/gst1-plugins-good/0001-*.patch`.
-  Also in `patches/gst1-plugins-bad/`: `0005` (XRGB32->BGRx, RGB565->RGB16) and `0006` (h264dec
+  Also in `patches/gst1-plugins-bad/`: `0005` (XBGR32->BGRx, RGB565->RGB16) and `0006` (h264dec
   add-borders), generated from the gst tree; 0004-0006 apply in order on the Buildroot-patched baseline.
 - Board results, `run_gst.sh` (stock `filesrc ! jpegparse ! v4l2jpegdec ! video/x-raw,... ! filesink`):
   scaled NV12 1024x600 PSNR-Y 43-51 dB on all 1280x720/1080p/4k/12MP images; XRGB 1024x600 42-44 dB (vs
@@ -432,6 +432,17 @@ Order: before JPEG, because JPEG needs RGB and this is testable with the existin
   the scan-out bandwidth vs XRGB). `fakesink` runs of RGB16 1080p, RGB16 720p and BGRx 720p also pass; only BGRx 1080p fails.
   CmaFree during playback is ~0 (24-136 kB, no `cma_alloc` failures in dmesg): it fits but with no headroom, so no second
   1080p client at the same time.
+
+#### T11f results: two H.264 videos at once, both on the PP (kernel #107, 1024x600 panel, `tests/run_dual.sh`, ivi-shell, no Qt)
+- Layout: layer 1000 = primary plane (full panel), layer 2000 = overlay (centred). Two `v4l2slh264dec` instances, own `waylandsink` each. Plane state: both NV12 dmabuf, plane-0 1024x600, plane-1 512x300+256+150, plane-2 unused.
+- 1024x600 clip on A (1:1) + same clip scaled to 512x300 on B, sync=true, 20 s: 29.9 / 29.9 fps, 0 dropped, no dmesg; CmaFree 78 -> 42 MB. sync=false: 69 / 68 fps (about 137 fps combined).
+- 1080p clip scaled to 1024x600 on A + 1024x600 clip scaled to 512x300 on B: A 31.5 fps, B only 15-18 fps (1 dropped), and one `cma_alloc ... 267 pages, ret -12` in dmesg (CmaFree min 10 MB). A 1080p stream takes nearly the whole VPU (about 33 fps alone), so the second one is decoder-bound.
+- Constraint: the primary plane cannot be moved or shrunk, so only the overlay video can be a smaller window.
+
+#### T11g: V4L2 format name for 32-bit RGB, and the gst 1.24 port
+- The PP writes the word `0xffRRGGBB` little endian, i.e. bytes B G R X, which V4L2 names `V4L2_PIX_FMT_XBGR32` (`XR24`, same as DRM `XR24`). The driver had reported `V4L2_PIX_FMT_XRGB32` (`BX24`, bytes X R G B), which gst 1.22 mapped to BGRx by accident and 1.24 maps (correctly) to xRGB, so stock `v4l2jpegdec` could not offer BGRx on 1.24. Driver renamed to XBGR32 (6.6, 6.12, 6.18); stock gst now maps it to BGRx, so only `v4l2codecs` (patch `0005`, now `XBGR32->BGRx`) needs a map line; the uncommitted `gstv4l2object.c` edit in the 1.22.9 good tree was dropped.
+- Verified: 1.22.9 + kernel 6.6.93: stock `v4l2jpegdec` offers `{NV12, BGRx, RGB16}`, scaled BGRx has no red/blue swap (swapped compare 5 dB), NV12 Y 51.7 dB against the ffmpeg reference (full range); H.264 NV12/RGB16 on plane-1, H.264 BGRx passes after rebuilding bad with the new `0005`.
+- gst 1.24.13 port (`patches/gst1-plugins-bad/1.24/`, good `0001` unchanged): 1.24 `select_src_format` fixates the whole caps, which collapsed the width/height range offered by `waylandsink` to 16x16 and asked the driver to scale to it; the size is now read before the fixate and counts only when downstream fixed it. 1.22.9 only fixates `format`, so it was never affected.
 
 ## 6. Not in scope (now)
 - Hardware decode for Qt still images (`QImage` / `QImageIOHandler`); stays on libjpeg-turbo (P11).

@@ -344,7 +344,7 @@ int main(int argc, char **argv)
 		switch (c) {
 		case 'd': dev = optarg; break;
 		case 'f':
-			if (!strcmp(optarg, "xrgb")) { fmt = V4L2_PIX_FMT_XRGB32; ext = "xrgb"; }
+			if (!strcmp(optarg, "xrgb")) { fmt = V4L2_PIX_FMT_XBGR32; ext = "xrgb"; }
 			else if (!strcmp(optarg, "rgb565")) { fmt = V4L2_PIX_FMT_RGB565; ext = "rgb565"; }
 			else if (strcmp(optarg, "nv12")) { fprintf(stderr, "bad -f\n"); return 2; }
 			break;
