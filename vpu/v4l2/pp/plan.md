@@ -444,6 +444,90 @@ Order: before JPEG, because JPEG needs RGB and this is testable with the existin
 - Verified: 1.22.9 + kernel 6.6.93: stock `v4l2jpegdec` offers `{NV12, BGRx, RGB16}`, scaled BGRx has no red/blue swap (swapped compare 5 dB), NV12 Y 51.7 dB against the ffmpeg reference (full range); H.264 NV12/RGB16 on plane-1, H.264 BGRx passes after rebuilding bad with the new `0005`.
 - gst 1.24.13 port (`patches/gst1-plugins-bad/1.24/`, good `0001` unchanged): 1.24 `select_src_format` fixates the whole caps, which collapsed the width/height range offered by `waylandsink` to 16x16 and asked the driver to scale to it; the size is now read before the fixate and counts only when downstream fixed it. 1.22.9 only fixates `format`, so it was never affected.
 
+### T12 — `V4L2_EVENT_SOURCE_CHANGE` for the stateful JPEG decoder
+Stateful-only: the stateless H.264 path (`v4l2slh264dec`) parses the SPS in userspace and has no event, so this
+touches only `V4L2_PIX_FMT_JPEG`. Today the stock `v4l2jpegdec` works without it because gst only waits for the
+event when the OUTPUT format has `V4L2_FMT_FLAG_DYN_RESOLUTION` (`gstv4l2videodec.c` around line 987) and takes the
+size from the `jpegparse` caps instead. What is missing: a size change inside a stream without new caps (MJPEG,
+camera), and plain V4L2 apps that do not parse JPEG headers.
+- Kernel (model: `mxc-jpeg`, decoder interface spec): set `V4L2_FMT_FLAG_DYN_RESOLUTION` on the JPEG OUTPUT format;
+  allow `vidioc_subscribe_event` for `SOURCE_CHANGE` (today only ctrl events and EOS); parse the header of the
+  first OUTPUT buffer and of every buffer whose size differs from the current one; on a change update the CAPTURE
+  format (native size, previous CAPTURE format and colorimetry kept), queue the event with
+  `V4L2_EVENT_SRC_CH_RESOLUTION`, mark the last CAPTURE buffer before the change with `V4L2_BUF_FLAG_LAST`, and hold
+  the job (no decode into the old buffers) until userspace has restarted CAPTURE (STREAMOFF, REQBUFS, STREAMON).
+- Contract with good `0001`: after the event gst re-negotiates; the downstream size must still win (CAPTURE `S_FMT`
+  to the downstream size after `G_FMT` reported the native one). Check this first: it is the risk of the step.
+- Tests: `t_jpeg_dec` extension (subscribe, decode a sequence of images with 2-3 different sizes, expect one event per
+  change, `LAST` on the right buffer, pixels correct after each change); MJPEG file with a size change in the middle
+  (ffmpeg concat of two sizes) through the stock pipeline, scaled and unscaled; `run_jpeg.sh all` and the T11a/b cases
+  as regression; the negative set still rejected cleanly.
+
+#### T12 implementation (kernel synced to the build tree, to be board-tested after the rebuild)
+Modelled on `mxc-jpeg` (the stock `v4l2jpegdec` is known to work with it). Files: `hantro_v4l2.c`, `hantro_g1_jpeg_dec.c`,
+`hantro_drv.c`, `hantro.h`; the three objects pass `gcc -fsyntax-only` with the kernel flags.
+- Module parameter `hantro_vpu.jpeg_srcchg` (default 1, `/sys/module/hantro_vpu/parameters/jpeg_srcchg`): 0 gives the old behaviour
+  (no `DYN_RESOLUTION` flag, no event, a size mismatch is a job error). It is the A/B switch for risk R10.
+- JPEG OUTPUT `ENUM_FMT` reports `V4L2_FMT_FLAG_DYN_RESOLUTION`; `vidioc_subscribe_event` (new) accepts `EOS` and `SOURCE_CHANGE` (decoder
+  with the parameter on) and passes everything else to the control subscription (`v4l2_ctrl_subscribe_event` alone refused `EOS`).
+- Initial event: `REQBUFS(OUTPUT)` arms it; the first OUTPUT buffer queued while CAPTURE is not streaming is parsed in `buf_queue`
+  (`hantro_jpeg_dec_peek`) and announced. Apps that start CAPTURE first (like `t_jpeg_dec` without `-E`) get no event.
+- Size change inside the stream: `device_run` finds a different 16-aligned size, calls `hantro_jpeg_source_change()` and returns
+  `-EAGAIN`: the job ends without consuming the buffers (power and clocks released). The function rewrites `src_fmt` (size only,
+  `sizeimage` kept), the crop and the CAPTURE format (size back to native, pixel format kept, compose reset; `jpeg_chg_apply`
+  lets it pass the "CAPTURE has buffers" check), queues the event, and if CAPTURE streams returns the next free CAPTURE buffer
+  empty with `LAST` (`next_buf_last` when none is queued). `job_ready` returns 0 while the change is pending, so no job can write
+  into the old buffers; the hold ends when CAPTURE streams again (STREAMOFF, REQBUFS, STREAMON). QBUF of the CAPTURE buffers is
+  checked against the new `sizeimage` by `buf_prepare`, so an old buffer cannot be reused.
+- Not done: only a change of the 16-aligned size counts (1000x563 to 1008x570 keeps the old visible crop); the sampling or
+  JFIF colour does not matter (CAPTURE is NV12/RGB); no `V4L2_EVENT_SRC_CH_COLORIMETRY`.
+- Test: `jpeg/t_jpeg_dec -E` (one fd, images in order, OUTPUT starts as 64x64, restart sequence per the stateful spec; pass = every
+  image decodes, one event per size change plus the first, `LAST` before every restart) and `run_jpeg.sh ev`
+  (no change, same size with other sampling, 1024x600 to 1280x720 to 1920x1080 to 1024x600 to 1000x563 native, and the same as XRGB scaled to
+  1024x600). Then the gst cases with the flag on and off: `run_gst.sh` (stock `v4l2jpegdec`, scaled and RGB), MJPEG files (T11b),
+  `showj.sh`; and an MJPEG file with a size change in the middle (ffmpeg concat). Regression: `run_jpeg.sh all`.
+
+#### T12 results (kernel #117, `jpeg_srcchg=1`)
+- `run_jpeg.sh ev`: all PASS. One initial event for 3 equal images; none extra for 4:2:0/4:2:2/4:4:0 at the same size; the sequence
+  1024x600, 1280x720, 1920x1080, 1024x600, 1000x563 gives 5 events and 4 `LAST` buffers, each image decodes at the right size
+  (native, and XRGB scaled to 1024x600 where format and scale survive every change). No dmesg output.
+- `run_jpeg.sh all`: 83 PASS (positives and `-n` cases), 10 negatives rejected cleanly, no dmesg output.
+- Stock gst `run_gst.sh` over the 23 images with the flag on: NV12, BGRx and RGB16 scaled to 1024x600 all OK; PSNR-Y 43-51 dB as in T11a
+  (j12/j13 1000x563 20 dB, j16/j17 not upscalable: the known cases); native 62-67 dB. MJPEG 1080p mp4 to BGRx 1024x600: 2.4 s, same as the flag off.
+- Visible rectangle: without a visible-size `S_FMT` the CAPTURE rectangle is the 16-aligned picture (1024x608 for 1024x600). That is the
+  old behaviour, not a T12 effect; the `-E` test accepts it.
+- Found: gst on a stream with sizes changing inside (`cat` of JPEGs of 1024x600/1280x720/1920x1080 into one file, `jpegparse`) stalled: after the
+  event gst queues its old CAPTURE buffers back and `buf_prepare` refused them ("plane 0 is too small"). Fix: while the change is pending
+  `buf_prepare` skips the CAPTURE size check (as `mxc-jpeg` does), and the job checks the size of the buffer it writes into
+  (`hantro_g1_jpeg_dec_run`), so a buffer queued before CAPTURE restarted cannot be overrun. Two more lost-drain cases fixed: a `DEC_CMD_STOP` issued while a change is pending, or already draining when the change is found, is replayed at CAPTURE restart (`jpeg_stop_pending`); `buf_prepare` also clamps the CAPTURE payload to the plane size. Retested on #121: `ev` all PASS, `all` 97 PASS, gst on a 10-image mixed-size MJPEG stream ends for NV12/BGRx scaled and native with the flag on and off, dmesg clean.
+
+### T13 — Shared NV12 canvas: several decoders write into one buffer (option A)
+Goal: split screen (e.g. 2x2 surveillance on the 1024x600 panel) with no compositing at all: every decoder's PP
+writes its picture into its own rectangle of one panel-sized NV12 buffer shown on the primary plane (Qt UI stays on
+the overlay, AR24). Builds on T8 (COMPOSE / PiP offset, stride = canvas width). The GC520 is not used. The VPU decode
+cap (1080p30 total, in the spec) bounds the sum of the sources; measured on the 1024x600 panel only.
+- T13a kernel, imported CAPTURE buffers: CAPTURE already allows `VB2_DMABUF`. `hantro_buf_init` paints the whole buffer
+  whenever `compose` is set, which on a shared canvas would erase the other quadrants: do not paint imported (DMABUF)
+  buffers, the owner clears the canvas once. Check that the PP base/stride from COMPOSE are computed from the imported
+  buffer's DMA address, that `sizeimage` checks accept a canvas larger than the picture, and the quadrant offset
+  alignment (left multiple of 8, top even; 512x300 quadrants of 1024x600 fit). Extend `tests/t_pp_fmt` (COMPOSE on a
+  DMABUF CAPTURE queue, offsets, `EBUSY`/`ERANGE` as in T8).
+- T13b test app (`tests/t_canvas`, plain V4L2 + KMS, no gst, no Qt): allocates the canvas as a dumb buffer (or CMA
+  dmabuf heap), exports it, opens N decoder contexts (stateless H.264 from Annex B files, reusing the T2/T3 test
+  decoder code), imports the same canvas into every context with its own COMPOSE rectangle, and sets the canvas as
+  the primary plane fb once. Every decoder writes in place, so the plane is never flipped.
+  Steps: 1 stream into a quadrant (pixels vs ffmpeg `scale`+`pad`, as T8); 2 streams; 4 streams of 1024x600/720p clips
+  scaled to 512x300 (fps per stream, sync to source rate, CMA, no dmesg).
+- T13c tearing check on the panel: every quadrant is written while it is scanned out, so a quadrant can show the
+  top of the new frame and the bottom of the old one for one refresh. Decode of a 512x300 output is short, so it may
+  not be visible; judge on the panel with motion clips. If it is visible, the fix is a second canvas plus a copy
+  (option B2, see §6) - not in this stage.
+- Pass: 4 streams on the 1024x600 panel at their source rate (within the spec cap), every quadrant correct
+  (P12 layer 2 per quadrant from a captured canvas), Qt UI on the overlay unaffected, no CMA errors, no tearing visible
+  to the user.
+- Not in T13: gst integration (one element/app owning several decoders), layouts other than a fixed grid, mixing
+  JPEG and H.264 sources (possible later, the PP path is the same).
+
 ## 6. Not in scope (now)
 - Hardware decode for Qt still images (`QImage` / `QImageIOHandler`); stays on libjpeg-turbo (P11).
 - Rotation (not available in JPEG combined mode), deinterlacing, alpha blending, standalone PP
@@ -456,6 +540,13 @@ Order: before JPEG, because JPEG needs RGB and this is testable with the existin
   node would be a second m2m device with its own queues and job scheduling (about T9 size) and would only
   add scaling of non-decoder sources (camera, software decode), which the GC520 2D engine (`etna2d`)
   already covers zero-copy. Revisit only if such a source needs the VPU scaler.
+- Split screen option B2 (fallback for T13 if tearing is visible): decoders write small NV12 buffers, the GC520 copies
+  them into a canvas as raw planes (Y as an A8 surface, UV as a 16-bit surface at half width/height); the GC520 cannot
+  write NV12 as a converting blit (`docs/2D Graphic Engine.docx`: NV12 destination only as multi-destination). No
+  conflict with the VPU (separate devices, shared only DDR and CMA; ordering by DQBUF before the blit since Hantro sets
+  no fences); the GC520 is time-shared with the Qt QPA plugin. An XRGB canvas through filter blit (YUV to RGB) is the
+  last resort (4x the bandwidth). Plain Weston with one `waylandsink` per stream is rejected: only two planes, the rest
+  is pixman (CPU).
 
 ## 7. Risks
 | # | Risk | Mitigation |
@@ -468,4 +559,7 @@ Order: before JPEG, because JPEG needs RGB and this is testable with the existin
 | R7 | YCbCr to RGB matrix/range wrong or rounding differs from ffmpeg | Test with colour bars first (T7); compare PSNR, not md5 |
 | R8 | JPEG register programming (tables, restart, odd sizes) is the largest single task | T9a facts first; vendor `jpegdec*` as reference; small stream set |
 | R9 | A large JPEG delays H.264 frames (one core) | Measure in T11; job granularity is one image |
+| R10 | `SOURCE_CHANGE` puts gst on its "wait for event" path, which may override the downstream size of good `0001` | Test the stock pipeline first in T12, adapt `0001` if needed |
+| R11 | Decoders writing a scanned-out canvas tear | T13c judges on the panel; B2 (second canvas + GC520 copy) as fallback, out of scope now |
+| R12 | COMPOSE/PP base wrong on imported dmabufs, or a context clears the shared canvas | T13a: no painting for DMABUF, `t_pp_fmt` checks before the multi-stream app |
 | R5 | CMA pressure in (a) at 1080p (about 61 MB with bitstream) | Enlarge CMA (P5); T6 |

@@ -23,6 +23,7 @@
 #include "hantro_hw.h"
 #include "hantro_g1_regs.h"
 #include "hantro_jpeg.h"
+#include "hantro_v4l2.h"
 
 /* Decoder registers */
 #define JPG_CTRL0_DEC_MODE_JPEG		(3U << 28)
@@ -277,6 +278,28 @@ static int hantro_jpeg_check(struct hantro_jpeg_hdr *h)
 	return 0;
 }
 
+/*
+ * Size of the image in an OUTPUT buffer, for the SOURCE_CHANGE event.  Fails when the data is
+ * not a supported JPEG (the job reports it later).
+ */
+int hantro_jpeg_dec_peek(struct vb2_buffer *vb, u32 *w, u32 *h)
+{
+	struct hantro_jpeg_hdr hdr;
+	void *vaddr = vb2_plane_vaddr(vb, 0);
+	int ret;
+
+	if (!vaddr)
+		return -EINVAL;
+	ret = hantro_jpeg_parse(vaddr, vb2_get_plane_payload(vb, 0), &hdr);
+	if (!ret)
+		ret = hantro_jpeg_check(&hdr);
+	if (ret)
+		return ret;
+	*w = hdr.width;
+	*h = hdr.height;
+	return 0;
+}
+
 /* Huffman code counts of a table into registers: {reg offset, width, lsb} per length */
 static void jpeg_set_ac_counts(const struct jpeg_huff *t, const u8 fld[16][3], u32 regs[7])
 {
@@ -442,9 +465,24 @@ int hantro_g1_jpeg_dec_run(struct hantro_ctx *ctx)
 	}
 	if (ALIGN(hdr.width, MB_DIM) != ctx->src_fmt.width ||
 	    ALIGN(hdr.height, MB_DIM) != ctx->src_fmt.height) {
+		if (hantro_jpeg_srcchg_enabled()) {
+			/* new size in the stream: tell userspace, keep the buffers queued */
+			hantro_jpeg_source_change(ctx, hdr.width, hdr.height);
+			return -EAGAIN;
+		}
 		vpu_err("JPEG: %ux%u does not match the OUTPUT format %ux%u\n",
 			hdr.width, hdr.height, ctx->src_fmt.width, ctx->src_fmt.height);
 		return -EINVAL;
+	}
+
+	/* CAPTURE buffers queued during a source change were not size checked: do it here */
+	{
+		struct vb2_v4l2_buffer *dst_buf = hantro_get_dst_buf(ctx);
+
+		if (vb2_plane_size(&dst_buf->vb2_buf, 0) < ctx->dst_fmt.plane_fmt[0].sizeimage) {
+			vpu_err("JPEG: CAPTURE buffer too small for the current format\n");
+			return -EINVAL;
+		}
 	}
 
 	/* Huffman tables: a missing DHT means the standard tables (T.81 Annex K) */

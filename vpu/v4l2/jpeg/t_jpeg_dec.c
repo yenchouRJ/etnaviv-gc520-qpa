@@ -1,7 +1,7 @@
 /*
  * t_jpeg_dec — decode JPEG files with the Hantro JPEG decoder (V4L2 mem2mem, no gstreamer).
  *
- *   t_jpeg_dec [-d /dev/videoN] [-f nv12|xrgb|rgb565] [-s WxH] [-n loops] [-o outdir] [-x] img.jpg...
+ *   t_jpeg_dec [-d /dev/videoN] [-f nv12|xrgb|rgb565] [-s WxH] [-n loops] [-o outdir] [-x | -E] img.jpg...
  *
  *   -s WxH   scale to WxH on the CAPTURE side (PP scaler); default: the picture size
  *   -n N     decode each image N times (timing; the last result is written)
@@ -9,6 +9,11 @@
  *            dir/<name>.size ("W H CW CH": CAPTURE buffer size, visible rectangle)
  *   -x       the image is expected to be rejected: pass when the job fails cleanly (error flag /
  *            ioctl error), fail when it decodes or hangs
+ *   -E       SOURCE_CHANGE test: all images go through ONE fd in the given order, like a stream.
+ *            The OUTPUT format starts as 64x64; CAPTURE is set up only after the event, and again
+ *            after every size change (drain to LAST, STREAMOFF, G_FMT, REQBUFS, STREAMON).
+ *            Pass when every image decodes, one event arrives per size change (plus the first)
+ *            and the old size ends with a LAST buffer.  -f/-s/-o as above.
  *
  * The OUTPUT format gets the picture size read from the first SOF marker, like a parser would
  * tell it.  One fd per image.  Exit code 0 when every image behaved as expected.
@@ -334,13 +339,350 @@ out:
 	return ret;
 }
 
+/* ---- SOURCE_CHANGE test: a stream of images with different sizes on one fd (-E) ---- */
+
+#define NCAP 3
+
+struct es {
+	int fd, cap_on;
+	unsigned fmt, sw, sh;
+	struct buf cap[NCAP];
+};
+
+static int ev_cap_stop(struct es *e)
+{
+	struct v4l2_requestbuffers rb = {};
+	unsigned type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, i;
+
+	if (!e->cap_on)
+		return 0;
+	xioctl(e->fd, VIDIOC_STREAMOFF, &type);
+	for (i = 0; i < NCAP; i++)
+		if (e->cap[i].p && e->cap[i].p != MAP_FAILED)
+			munmap(e->cap[i].p, e->cap[i].len);
+	memset(e->cap, 0, sizeof(e->cap));
+	rb.type = type;
+	rb.memory = V4L2_MEMORY_MMAP;
+	rb.count = 0;
+	e->cap_on = 0;
+	return xioctl(e->fd, VIDIOC_REQBUFS, &rb);
+}
+
+/* G_FMT (+ S_FMT to the wanted format/size), REQBUFS, queue all, STREAMON */
+static int ev_cap_start(struct es *e, struct v4l2_format *fc, struct v4l2_selection *sel)
+{
+	struct v4l2_requestbuffers rb = {};
+	unsigned type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, i;
+
+	memset(fc, 0, sizeof(*fc));
+	fc->type = type;
+	if (xioctl(e->fd, VIDIOC_G_FMT, fc))
+		return -1;
+	fc->fmt.pix_mp.pixelformat = e->fmt;
+	if (e->sw) {
+		fc->fmt.pix_mp.width = e->sw;
+		fc->fmt.pix_mp.height = e->sh;
+	}
+	if (xioctl(e->fd, VIDIOC_S_FMT, fc) || fc->fmt.pix_mp.pixelformat != e->fmt)
+		return -2;
+	memset(sel, 0, sizeof(*sel));
+	sel->type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+	sel->target = V4L2_SEL_TGT_COMPOSE;
+	if (xioctl(e->fd, VIDIOC_G_SELECTION, sel))
+		sel->r.width = sel->r.height = 0;
+	rb.type = type;
+	rb.memory = V4L2_MEMORY_MMAP;
+	rb.count = NCAP;
+	if (xioctl(e->fd, VIDIOC_REQBUFS, &rb) || rb.count < NCAP)
+		return -3;
+	for (i = 0; i < NCAP; i++) {
+		struct v4l2_buffer vb = {};
+		struct v4l2_plane pl = {};
+
+		vb.type = type;
+		vb.memory = V4L2_MEMORY_MMAP;
+		vb.index = i;
+		vb.m.planes = &pl;
+		vb.length = 1;
+		if (xioctl(e->fd, VIDIOC_QUERYBUF, &vb))
+			return -4;
+		e->cap[i].len = pl.length;
+		e->cap[i].p = mmap(NULL, pl.length, PROT_READ | PROT_WRITE, MAP_SHARED, e->fd, pl.m.mem_offset);
+		if (e->cap[i].p == MAP_FAILED)
+			return -5;
+		memset(e->cap[i].p, 0x55, pl.length);
+		memset(&pl, 0, sizeof(pl));
+		pl.length = e->cap[i].len;
+		if (xioctl(e->fd, VIDIOC_QBUF, &vb))
+			return -6;
+	}
+	if (xioctl(e->fd, VIDIOC_STREAMON, &type))
+		return -7;
+	e->cap_on = 1;
+	return 0;
+}
+
+static unsigned ev_hash(const unsigned char *p, size_t n)
+{
+	unsigned h = 2166136261u;
+
+	while (n--)
+		h = (h ^ *p++) * 16777619u;
+	return h;
+}
+
+static int run_events(const char *dev, char **files, int nfiles, unsigned fmt, const char *ext,
+		      unsigned sw, unsigned sh, const char *outdir)
+{
+	struct es e = { .fmt = fmt, .sw = sw, .sh = sh };
+	struct v4l2_event_subscription sub = { .type = V4L2_EVENT_SOURCE_CHANGE };
+	struct v4l2_format fo = {}, fc = {};
+	struct v4l2_requestbuffers rb = {};
+	struct v4l2_selection sel = {};
+	struct buf bo = {};
+	unsigned char **img = calloc(nfiles, sizeof(*img));
+	long *len = calloc(nfiles, sizeof(*len));
+	unsigned *iw = calloc(nfiles, sizeof(unsigned)), *ih = calloc(nfiles, sizeof(unsigned));
+	long maxn = 0;
+	int i, nev = 0, nlast = 0, expect_ev = 1, fails = 0, ret = 1;
+	unsigned type, pw = 0, ph = 0;
+
+	for (i = 0; i < nfiles; i++) {
+		FILE *f = fopen(files[i], "rb");
+
+		if (!f) {
+			perror(files[i]);
+			goto out;
+		}
+		fseek(f, 0, SEEK_END);
+		len[i] = ftell(f);
+		fseek(f, 0, SEEK_SET);
+		img[i] = malloc(len[i]);
+		if (fread(img[i], 1, len[i], f) != (size_t)len[i] || jpeg_size(img[i], len[i], &iw[i], &ih[i])) {
+			fprintf(stderr, "%s: not a usable JPEG\n", files[i]);
+			fclose(f);
+			goto out;
+		}
+		fclose(f);
+		if (len[i] > maxn)
+			maxn = len[i];
+		/* the driver switches on a change of the 16-aligned size */
+		if (i && (((iw[i] + 15) & ~15u) != ((pw + 15) & ~15u) || ((ih[i] + 15) & ~15u) != ((ph + 15) & ~15u)))
+			expect_ev++;
+		pw = iw[i];
+		ph = ih[i];
+	}
+
+	e.fd = open(dev, O_RDWR | O_NONBLOCK);
+	if (e.fd < 0) {
+		perror(dev);
+		goto out;
+	}
+	if (xioctl(e.fd, VIDIOC_SUBSCRIBE_EVENT, &sub)) {
+		printf("SKIP events: SOURCE_CHANGE not available (%s)\n", strerror(errno));
+		ret = 0;
+		goto out;
+	}
+
+	fo.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+	fo.fmt.pix_mp.width = fo.fmt.pix_mp.height = 64;	/* the real size comes with the event */
+	fo.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_JPEG;
+	fo.fmt.pix_mp.num_planes = 1;
+	fo.fmt.pix_mp.plane_fmt[0].sizeimage = (maxn + 4095) & ~4095L;
+	if (xioctl(e.fd, VIDIOC_S_FMT, &fo)) {
+		perror("S_FMT(OUTPUT)");
+		goto out;
+	}
+	rb.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+	rb.memory = V4L2_MEMORY_MMAP;
+	rb.count = 1;
+	if (xioctl(e.fd, VIDIOC_REQBUFS, &rb)) {
+		perror("REQBUFS(OUTPUT)");
+		goto out;
+	}
+	{
+		struct v4l2_buffer vb = {};
+		struct v4l2_plane pl = {};
+
+		vb.type = rb.type;
+		vb.memory = V4L2_MEMORY_MMAP;
+		vb.m.planes = &pl;
+		vb.length = 1;
+		if (xioctl(e.fd, VIDIOC_QUERYBUF, &vb))
+			goto out;
+		bo.len = pl.length;
+		bo.p = mmap(NULL, pl.length, PROT_READ | PROT_WRITE, MAP_SHARED, e.fd, pl.m.mem_offset);
+		if (bo.p == MAP_FAILED)
+			goto out;
+	}
+	type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+	if (xioctl(e.fd, VIDIOC_STREAMON, &type)) {
+		perror("STREAMON(OUTPUT)");
+		goto out;
+	}
+
+	for (i = 0; i < nfiles; i++) {
+		struct v4l2_buffer q = {}, vb;
+		struct v4l2_plane qp = {}, pl;
+		struct pollfd p = { .fd = e.fd, .events = POLLIN | POLLOUT | POLLPRI };
+		const char *name = strrchr(files[i], '/') ? strrchr(files[i], '/') + 1 : files[i];
+		double t0 = now_ms();
+		int got = 0, out_done = 0, changed = 0;
+		unsigned bytes = 0, flags = 0, cw = 0, ch = 0;
+
+		memcpy(bo.p, img[i], len[i]);
+		qp.bytesused = len[i];
+		qp.length = bo.len;
+		q.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+		q.memory = V4L2_MEMORY_MMAP;
+		q.m.planes = &qp;
+		q.length = 1;
+		if (xioctl(e.fd, VIDIOC_QBUF, &q)) {
+			printf("FAIL %s: QBUF(OUTPUT) %s\n", name, strerror(errno));
+			fails++;
+			break;
+		}
+
+		while (!(got && out_done)) {
+			struct v4l2_event ev = {};
+
+			if (now_ms() - t0 > TMO_MS) {
+				printf("FAIL %s: HANG (events %d, capture %s)\n", name, nev, e.cap_on ? "on" : "off");
+				fails++;
+				goto done;
+			}
+			poll(&p, 1, 100);
+			if (!xioctl(e.fd, VIDIOC_DQEVENT, &ev) && ev.type == V4L2_EVENT_SOURCE_CHANGE) {
+				int r, lastseen = !e.cap_on;
+
+				nev++;
+				changed = 1;
+				/* drain the old size up to the LAST buffer, then restart CAPTURE */
+				while (!lastseen && now_ms() - t0 < TMO_MS) {
+					r = wait_dq(e.fd, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, &vb, &pl);
+					if (r == -EPIPE) {
+						lastseen = 1;
+						nlast++;
+					} else if (!r && (vb.flags & V4L2_BUF_FLAG_LAST)) {
+						lastseen = 1;
+						nlast++;
+					} else if (r) {
+						break;
+					}
+				}
+				if (!lastseen) {
+					printf("FAIL %s: no LAST buffer after SOURCE_CHANGE\n", name);
+					fails++;
+					goto done;
+				}
+				ev_cap_stop(&e);
+				r = ev_cap_start(&e, &fc, &sel);
+				if (r) {
+					printf("FAIL %s: CAPTURE restart failed (%d, %s)\n", name, r, strerror(errno));
+					fails++;
+					goto done;
+				}
+				continue;
+			}
+			if (!e.cap_on)
+				continue;
+			if (!got) {
+				memset(&vb, 0, sizeof(vb));
+				memset(&pl, 0, sizeof(pl));
+				vb.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+				vb.memory = V4L2_MEMORY_MMAP;
+				vb.m.planes = &pl;
+				vb.length = 1;
+				if (!xioctl(e.fd, VIDIOC_DQBUF, &vb)) {
+					got = 1;
+					flags = vb.flags;
+					bytes = pl.bytesused;
+					cw = fc.fmt.pix_mp.width;
+					ch = fc.fmt.pix_mp.height;
+					if (vb.index < NCAP && outdir) {
+						char path[512];
+						FILE *o;
+
+						snprintf(path, sizeof(path), "%s/%.*s.%s", outdir, (int)(strlen(name) - 4), name, ext);
+						o = fopen(path, "wb");
+						if (o) {
+							fwrite(e.cap[vb.index].p, 1, bytes ? bytes : e.cap[vb.index].len, o);
+							fclose(o);
+						}
+						snprintf(path, sizeof(path), "%s/%.*s.size", outdir, (int)(strlen(name) - 4), name);
+						o = fopen(path, "w");
+						if (o) {
+							fprintf(o, "%u %u %u %u\n", cw, ch, sel.r.width, sel.r.height);
+							fclose(o);
+						}
+					}
+					printf("  %s: capture %ux%u visible %ux%u hash %08x\n", name, cw, ch, sel.r.width,
+					       sel.r.height, ev_hash(e.cap[vb.index].p, bytes ? bytes : e.cap[vb.index].len));
+					/* hand the buffer back */
+					memset(&pl, 0, sizeof(pl));
+					pl.length = e.cap[vb.index].len;
+					xioctl(e.fd, VIDIOC_QBUF, &vb);
+				}
+			}
+			if (!out_done) {
+				struct v4l2_buffer vo = {};
+				struct v4l2_plane po = {};
+
+				vo.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+				vo.memory = V4L2_MEMORY_MMAP;
+				vo.m.planes = &po;
+				vo.length = 1;
+				if (!xioctl(e.fd, VIDIOC_DQBUF, &vo)) {
+					out_done = 1;
+					flags |= vo.flags & V4L2_BUF_FLAG_ERROR;
+				}
+			}
+		}
+		if (flags & V4L2_BUF_FLAG_ERROR) {
+			printf("FAIL %s: buffer error flag\n", name);
+			fails++;
+		} else if (flags & V4L2_BUF_FLAG_LAST) {
+			printf("FAIL %s: decoded buffer carries LAST\n", name);
+			fails++;
+		} else {
+			unsigned wantw = sw ? sw : iw[i], wanth = sh ? sh : ih[i];
+			/* native output keeps the 16-aligned picture (no crop without a visible-size S_FMT) */
+			unsigned maxw = sw ? sw : (wantw + 15) & ~15u, maxh = sh ? sh : (wanth + 15) & ~15u;
+
+			if (sel.r.width < wantw || sel.r.width > maxw) {
+				printf("FAIL %s: visible width %u, expected %u..%u\n", name, sel.r.width, wantw, maxw);
+				fails++;
+			} else if (sel.r.height < wanth || sel.r.height > maxh) {
+				printf("FAIL %s: visible height %u, expected %u..%u\n", name, sel.r.height, wanth, maxh);
+				fails++;
+			} else {
+				printf("PASS %s: %ux%u%s\n", name, iw[i], ih[i], changed ? " (after SOURCE_CHANGE)" : "");
+			}
+		}
+	}
+done:
+	if (nev != expect_ev) {
+		printf("FAIL events: %d SOURCE_CHANGE, expected %d\n", nev, expect_ev);
+		fails++;
+	}
+	printf("%s events %d (expected %d), LAST buffers %d, %d images\n", fails ? "FAIL" : "PASS", nev, expect_ev,
+	       nlast, nfiles);
+	ret = fails ? 1 : 0;
+out:
+	if (e.fd > 0) {
+		ev_cap_stop(&e);
+		close(e.fd);
+	}
+	return ret;
+}
+
 int main(int argc, char **argv)
 {
 	const char *dev = "/dev/video0", *outdir = NULL, *ext = "nv12";
 	unsigned fmt = V4L2_PIX_FMT_NV12, sw = 0, sh = 0;
-	int loops = 1, expect_fail = 0, rc = 0, c;
+	int loops = 1, expect_fail = 0, rc = 0, c, events = 0;
 
-	while ((c = getopt(argc, argv, "d:f:s:n:o:x")) != -1) {
+	while ((c = getopt(argc, argv, "d:f:s:n:o:xE")) != -1) {
 		switch (c) {
 		case 'd': dev = optarg; break;
 		case 'f':
@@ -354,13 +696,16 @@ int main(int argc, char **argv)
 		case 'n': loops = atoi(optarg); break;
 		case 'o': outdir = optarg; break;
 		case 'x': expect_fail = 1; break;
+		case 'E': events = 1; break;
 		default: return 2;
 		}
 	}
 	if (optind >= argc || loops < 1) {
-		fprintf(stderr, "usage: %s [-d dev] [-f nv12|xrgb|rgb565] [-s WxH] [-n loops] [-o outdir] [-x] img.jpg...\n", argv[0]);
+		fprintf(stderr, "usage: %s [-d dev] [-f nv12|xrgb|rgb565] [-s WxH] [-n loops] [-o outdir] [-x | -E] img.jpg...\n", argv[0]);
 		return 2;
 	}
+	if (events)
+		return run_events(dev, argv + optind, argc - optind, fmt, ext, sw, sh, outdir);
 	for (; optind < argc; optind++)
 		rc |= decode(dev, argv[optind], fmt, ext, sw, sh, loops, outdir, expect_fail);
 	return rc;
