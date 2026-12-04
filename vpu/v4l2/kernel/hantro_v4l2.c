@@ -1216,7 +1216,7 @@ hantro_buf_plane_check(struct vb2_buffer *vb,
 	return 0;
 }
 
-/* Letterbox: paint the whole buffer black once, the PP only writes inside COMPOSE */
+/* Letterbox: paint the whole (MMAP) buffer black once, the PP only writes inside COMPOSE */
 static int hantro_buf_init(struct vb2_buffer *vb)
 {
 	struct hantro_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
@@ -1224,8 +1224,13 @@ static int hantro_buf_init(struct vb2_buffer *vb)
 	size_t size, luma;
 	u8 *p;
 
+	/*
+	 * Imported (DMABUF) buffers are not painted: they may be a canvas shared by several
+	 * contexts (split screen), whose owner clears it once; painting here would erase the
+	 * pictures the others have already written.
+	 */
 	if (ctx->is_encoder || vb->type != V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE ||
-	    !ctx->compose.width)
+	    vb->memory == V4L2_MEMORY_DMABUF || !ctx->compose.width)
 		return 0;
 
 	p = vb2_plane_vaddr(vb, 0);

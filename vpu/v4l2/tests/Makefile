@@ -9,11 +9,13 @@ CC := $(B)/output/host/bin/aarch64-nuvoton-linux-gnu-gcc
 endif
 CFLAGS ?= -O2 -g -Wall -Wextra
 OUT := build
-TESTS := t_pp_fmt
+TESTS := t_pp_fmt t_canvas
 
 all: $(addprefix $(OUT)/,$(TESTS))
 $(OUT)/%: %.c pp_test.h | $(OUT)
 	$(CC) $(CFLAGS) -o $@ $<
+$(OUT)/t_canvas: t_canvas.c | $(OUT)
+	$(CC) $(CFLAGS) -I$(B)/output/staging/usr/include/libdrm -o $@ $< -ldrm
 $(OUT):
 	mkdir -p $@
 .PHONY: all

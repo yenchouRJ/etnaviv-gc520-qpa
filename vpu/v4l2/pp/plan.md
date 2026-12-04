@@ -528,6 +528,20 @@ cap (1080p30 total, in the spec) bounds the sum of the sources; measured on the 
 - Not in T13: gst integration (one element/app owning several decoders), layouts other than a fixed grid, mixing
   JPEG and H.264 sources (possible later, the PP path is the same).
 
+#### T13 results (kernel #122, JPEG sources)
+- Deviation: no stateless H.264 request-API test app exists (the T2/T3 runs went through gst), so `tests/t_canvas` feeds raw MJPEG
+  streams. The PP, COMPOSE and imported-canvas path is the same for H.264; an H.264 canvas run needs gst or a new app.
+- T13a: `hantro_buf_init` no longer paints DMABUF CAPTURE buffers. Before the fix (#121) a context started late erased the
+  earlier cells (staged start, 1 frame each: cells 0-2 all Y=16); on #122 all four cells keep their picture.
+- A source of exactly the panel size stays native (1024x600 -> CAPTURE 1024x608), so the canvas buffer is 1024x608 and KMS shows
+  the top 600 lines (`t_canvas` takes the format the driver returns).
+- 2x2 grid of 512x300 cells (1024x600 and 1080p sources): cells are bit-exact with a stand-alone `t_jpeg_dec -s 512x300` decode;
+  PSNR-Y 27 dB vs ffmpeg bicubic (PP down-scale differs; `cmp_canvas.sh` threshold 25 dB); unused cells stay Y=16; no dmesg output.
+- Rate: decode of one 1024x600 frame 6 ms, one 1080p frame 19.6 ms (into 512x300); the VPU is serial, so 600/1080/600/1080 gives
+  about 20 frames/s per source (the sum of the four, 50 ms). Not 30 fps: bounded by the two 1080p JPEG decodes.
+- Not done: `t_pp_fmt` COMPOSE-on-DMABUF checks, the tearing judgement on the panel (T13c, user's eyes), H.264 sources,
+  positioning from gst (stock `v4l2videodec` has no per-element canvas/compose property; to be looked at later).
+
 ## 6. Not in scope (now)
 - Hardware decode for Qt still images (`QImage` / `QImageIOHandler`); stays on libjpeg-turbo (P11).
 - Rotation (not available in JPEG combined mode), deinterlacing, alpha blending, standalone PP
