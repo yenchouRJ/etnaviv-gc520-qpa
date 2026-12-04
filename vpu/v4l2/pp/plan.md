@@ -539,7 +539,9 @@ cap (1080p30 total, in the spec) bounds the sum of the sources; measured on the 
   PSNR-Y 27 dB vs ffmpeg bicubic (PP down-scale differs; `cmp_canvas.sh` threshold 25 dB); unused cells stay Y=16; no dmesg output.
 - Rate: decode of one 1024x600 frame 6 ms, one 1080p frame 19.6 ms (into 512x300); the VPU is serial, so 600/1080/600/1080 gives
   about 20 frames/s per source (the sum of the four, 50 ms). Not 30 fps: bounded by the two 1080p JPEG decodes.
-- Not done: `t_pp_fmt` COMPOSE-on-DMABUF checks, the tearing judgement on the panel (T13c, user's eyes), H.264 sources,
+- T13c: 2x2 canvas on the panel (weston stopped, 20 fps, 30 s, every quadrant written in place while scanned out): user's visual check shows
+  correct output, no flicker, no tearing. Option B2 is not needed for this load.
+- Not done: `t_pp_fmt` COMPOSE-on-DMABUF checks, H.264 sources,
   positioning from gst (stock `v4l2videodec` has no per-element canvas/compose property; to be looked at later).
 
 ## 6. Not in scope (now)
