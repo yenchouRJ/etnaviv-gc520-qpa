@@ -1,7 +1,7 @@
 # nucanvas
 
 GStreamer element that places several video streams into one shared NV12 canvas (one memory, written in place, pushed at
-`fps`). Plan and design: `../plan.md`. Status: T1 (copy mode) and T2 (MJPEG canvas mode) done; H.264 canvas mode is T3.
+`fps`). Plan and design: `../plan.md`. Status: T1 (copy mode) and T2 (MJPEG) and T3 (H.264) canvas mode done.
 
 ```
 gst-launch-1.0 nucanvas name=c width=1024 height=608 bg=0x203040 \
@@ -30,6 +30,8 @@ Canvas mode (zero copy)
   into its cell of the canvas through the VPU post-processor: no CPU copy. Same command line as above, the decoder in the branch:
   `filesrc location=a.avi ! avidemux ! jpegparse ! v4l2jpegdec ! c.sink_0`. Anything else in a branch (camera, software decoder,
   `videotestsrc`, an unpatched decoder, `memory=system`) is copy mode; both can be mixed in one canvas.
+- H.264: `filesrc ! qtdemux ! h264parse ! v4l2slh264dec ! c.sink_0` with the patched gst-plugins-bad (`../../patches/gst1-plugins-bad/0007-*`); streams with
+  B-frames/output reordering are refused. The dumb canvas has some slack after the NV12 data (decoder motion vector area).
 - The decoder asks the sink pad `nucanvas/cell` (custom query: canvas size, cell) and imports the pad's ALLOCATION pool (buffers that all
   wrap the one canvas dmabuf). Sources need timestamps (GstVideoAggregator rule), e.g. from `avidemux`.
 - The decoders write while the canvas is displayed: a frame can be torn inside a cell, and a decoder runs a few frames ahead.

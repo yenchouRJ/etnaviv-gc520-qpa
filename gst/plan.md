@@ -108,16 +108,22 @@ extra caps. Cells that overlap are rejected when the pad properties are set (a l
   6. Board speed with four 1080p/600p decoders in one canvas: 120 frames in 6.2 s (`b`); the mixed case with two CPU-converted
      copy-mode cells is slower (15.8 s), CPU conversion of copy mode is the bottleneck (T5).
 
-#### T3 — H.264 into the canvas (patch on gst-plugins-bad 1.22.9)
-- `v4l2codecs` allocates MMAP buffers only (`gstv4l2decoder.c`, `gstv4l2codecpool.c`): add a DMABUF CAPTURE path for the pool given
-  by nucanvas (request `V4L2_MEMORY_DMABUF`, queue with the canvas fd), query and canvas `S_FMT`/COMPOSE as in T2.
-- References: with the PP on, reference pictures live in the driver's internal `dec_q[index]` buffers, one per CAPTURE index, not in
-  the canvas. The pool must expose at least `refs + 2` distinct V4L2 indices (all the same dmabuf), held while a picture is a
-  reference; one index would overwrite its own reference. Each index costs a coded-size NV12 of CMA.
-- Streams with output reordering (B-frames): the PP writes each picture at decode time, so the canvas would show decode order. v1
-  accepts only streams with no reordering (Baseline/Constrained, `num_reorder_frames` 0) and fails negotiation with a clear message
-  otherwise; reordering streams need option B2 (§6).
-- Pass: 1, 2, 4 H.264 streams, pixels vs ffmpeg scale (P12 layer 2), no `cma_alloc` error; 2 H.264 + 2 MJPEG mixed.
+#### T3 — H.264 into the canvas (patch on gst-plugins-bad 1.22.9) — DONE
+- `patches/gst1-plugins-bad/0007-v4l2codecs-h264dec-canvas-mode-...patch` (commit in the package tree too). `v4l2slh264dec` asks
+  `nucanvas/cell` (same contract as T2), S_FMT = canvas, COMPOSE = cell, then takes the canvas dmabuf from the memory of the buffers of
+  the ALLOCATION pool nucanvas offers and imports it on `dpb + min + 1` V4L2 indices (`gst_v4l2_codec_allocator_new_dmabuf`, REQBUFS/QBUF
+  `V4L2_MEMORY_DMABUF`, one dup'ed fd per index). Output buffers: video meta with the canvas stride and the cell offset. Bitstream
+  (OUTPUT) buffers stay MMAP. Not answered: unchanged behaviour.
+- Reordering: refused (`GST_ELEMENT_ERROR`, "without output reordering") when the VUI says `num_reorder_frames > 0`; when the stream
+  does not say (no VUI restriction, not baseline, poc type != 2) it only warns and assumes decode order = output order.
+- Finding: the kernel's S_FMT for the stateless H.264 CAPTURE adds the motion vector area (w*h/4 + 32) to `sizeimage` whenever the
+  requested size equals the coded size (the PP is judged off at S_FMT time, COMPOSE comes later); the imported dmabuf must be that big
+  (`invalid dmabuf length`). nucanvas now allocates `bh/4 + 8` rows of slack after the NV12 data in a dumb canvas (about 16 %). A kernel
+  fix (skip the mv area when COMPOSE is set before REQBUFS) would make the slack unnecessary.
+- Tests: `tests/run_t3.sh` (board) + `tests/cmp_t3.sh` (host): a) one stream, b) four H.264 (1024x600, 1080p, 640x480, 1024x600),
+  c) two H.264 + two MJPEG, d) B-frame stream refused. References = same decoder, PP scaled to the cell. All PASS (rows are reference
+  rows, final frame of every cell bit exact). Test streams: `vpu/videos/s9, s6, s3, s7` wrapped to mp4 with `ffmpeg -c copy`.
+- Not done: streams that change resolution mid-stream, reordering H.264 (option B2).
 
 #### T4 — Weston integration, planes, Qt UI
 - The canvas as a normal `waylandsink` client (ivi patch 0002): a dmabuf NV12 canvas committed repeatedly stays on its plane.

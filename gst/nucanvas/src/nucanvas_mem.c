@@ -42,9 +42,11 @@ nucanvas_mem_alloc (NuCanvasMem * m, NuCanvasMemType type, const gchar * device,
       g_set_error (err, GST_RESOURCE_ERROR, GST_RESOURCE_ERROR_OPEN_READ_WRITE, "cannot open %s: %s", device, g_strerror (errno));
       return FALSE;
     }
-    /* NV12 as one 8 bpp buffer of bh * 3/2 rows */
+    /* NV12 as one 8 bpp buffer of bh * 3/2 rows, plus bh/4 + 8 rows of slack: the stateless H.264 decoder asks for
+     * a CAPTURE buffer that also holds its motion vector data (w*h/4 + 32 bytes) when the canvas size equals the
+     * coded size, even though the post-processor does not use that part. */
     cd.width = width;
-    cd.height = bh * 3 / 2;
+    cd.height = bh * 3 / 2 + bh / 4 + 8;
     cd.bpp = 8;
     if (ioctl (fd, DRM_IOCTL_MODE_CREATE_DUMB, &cd)) {
       g_set_error (err, GST_RESOURCE_ERROR, GST_RESOURCE_ERROR_FAILED, "CREATE_DUMB %ux%u failed: %s", cd.width, cd.height, g_strerror (errno));
