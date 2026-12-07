@@ -525,8 +525,7 @@ cap (1080p30 total, in the spec) bounds the sum of the sources; measured on the 
 - Pass: 4 streams on the 1024x600 panel at their source rate (within the spec cap), every quadrant correct
   (P12 layer 2 per quadrant from a captured canvas), Qt UI on the overlay unaffected, no CMA errors, no tearing visible
   to the user.
-- Not in T13: gst integration (one element/app owning several decoders), layouts other than a fixed grid, mixing
-  JPEG and H.264 sources (possible later, the PP path is the same).
+- Not in T13: gst integration (see `gst/plan.md`), layouts other than a fixed grid, mixing JPEG and H.264 sources (`gst/plan.md` T3).
 
 #### T13 results (kernel #122, JPEG sources)
 - Deviation: no stateless H.264 request-API test app exists (the T2/T3 runs went through gst), so `tests/t_canvas` feeds raw MJPEG
@@ -544,6 +543,9 @@ cap (1080p30 total, in the spec) bounds the sum of the sources; measured on the 
 - Not done: `t_pp_fmt` COMPOSE-on-DMABUF checks, H.264 sources,
   positioning from gst (stock `v4l2videodec` has no per-element canvas/compose property; to be looked at later).
 
+### Split screen from gst
+Continued in `gst/plan.md` (repo root) (module `nucanvas`, T1-T5 there): decoders of both codecs write into one canvas positioned from one gst command line.
+
 ## 6. Not in scope (now)
 - Hardware decode for Qt still images (`QImage` / `QImageIOHandler`); stays on libjpeg-turbo (P11).
 - Rotation (not available in JPEG combined mode), deinterlacing, alpha blending, standalone PP
@@ -556,7 +558,7 @@ cap (1080p30 total, in the spec) bounds the sum of the sources; measured on the 
   node would be a second m2m device with its own queues and job scheduling (about T9 size) and would only
   add scaling of non-decoder sources (camera, software decode), which the GC520 2D engine (`etna2d`)
   already covers zero-copy. Revisit only if such a source needs the VPU scaler.
-- Split screen option B2 (fallback for T13 if tearing is visible): decoders write small NV12 buffers, the GC520 copies
+- Split screen option B2 (fallback if tearing or B-frame order is a problem; T13c showed no tearing for I-only MJPEG): decoders write small NV12 buffers, the GC520 copies
   them into a canvas as raw planes (Y as an A8 surface, UV as a 16-bit surface at half width/height); the GC520 cannot
   write NV12 as a converting blit (`docs/2D Graphic Engine.docx`: NV12 destination only as multi-destination). No
   conflict with the VPU (separate devices, shared only DDR and CMA; ordering by DQBUF before the blit since Hantro sets
