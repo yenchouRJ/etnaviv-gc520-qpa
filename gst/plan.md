@@ -54,14 +54,24 @@ extra caps. Cells that overlap are rejected when the pad properties are set (a l
 - Cell move/resize at runtime: the kernel accepts COMPOSE only while CAPTURE has no buffers, so a change is a reconfigure event
   upstream, the decoder restarts CAPTURE (JPEG already does for `SOURCE_CHANGE`), nucanvas refills the old cell with `bg`.
 
-#### T1 — nucanvas skeleton, copy mode, host build (no board)
-- Package layout, meson, element and pad class, property validation (cells inside the canvas, no overlap, alignment x multiple of 8 and
-  y even as the PP rules of T8), canvas allocator (host: system memory; target: DRM dumb + dmabuf), `bg` fill.
-- Host tests: four `videotestsrc` into 2x2 -> `filesink`, cells compared with ffmpeg; gaps equal `bg`; EOS and latency; pad added and
-  removed at runtime.
-- Cross-build the plugin with the Buildroot toolchain; it loads on the board (`gst-inspect-1.0 nucanvas`).
-- Kernel (with T2): in canvas mode CAPTURE `S_FMT` keeps the exact requested size also when it equals the source size (T13 got 1024x608
-  for a 1024x600 source because "requested == coded" stays native); rule: COMPOSE set before `REQBUFS(DMABUF)` always means PP.
+#### T1 — nucanvas skeleton, copy mode — DONE
+- Package layout, meson, element and pad class, property validation (cells inside the canvas, no overlap, alignment: x and y even,
+  width multiple of 8, height even, cell >= 16x16 = the PP rules of T8), canvas memory (system or DRM dumb exported as dmabuf), `bg` fill.
+- Tests (run on the board, compared on the host): four `videotestsrc` into 2x2 (bit exact), gaps equal `bg`, I420/BGRx input scaled
+  (PSNR vs ffmpeg), dumb/dmabuf canvas identical to system memory, five invalid layouts rejected with a reason, early EOS keeps the
+  last picture, pad added / rejected change / removed while playing (`t_pads`).
+- Cross-build with the Buildroot toolchain; the plugin loads on the board (`gst-inspect-1.0 nucanvas`).
+- Deviation: no host build. The host has gst 1.24.2 runtime only (no headers, no meson), so building and testing are done with the
+  Buildroot cross toolchain against 1.22.9, on the board. Host-side gst version exposure (R9) is therefore not exercised.
+- Results (board #122, gst 1.22.9): `tests/cmp_t1.sh` all PASS (a: 4 cells bit exact over 20 frames; b: gaps exact, PSNR-Y 43/54 dB;
+  c: dumb == system; d: 5 rejects; e: 20 frames, cell holds).
+- Findings: (1) gst-launch sets `sink_N::prop` through `GstChildProxy`, which the element must implement itself (as `compositor`
+  does). (2) pad properties arrive in no fixed order, so overlap checks cannot run per property before the pipeline runs; they run at
+  negotiation, and per change only while playing. (3) a persistent `GST_MAP_WRITE` of the canvas `GstMemory` makes every consumer
+  map a copy, which showed stale frames in the file: the canvas keeps its own CPU mapping (`malloc` or mmap of the dmabuf) and the
+  `GstMemory` is never mapped by the element. (4) a downstream element that queues buffers sees later pixels (shared canvas, by design).
+- Still open for T2: kernel rule "COMPOSE set before `REQBUFS(DMABUF)` always means PP, size not snapped to the source" (T13 got
+  1024x608 for a 1024x600 source because "requested == coded" stays native).
 
 #### T2 — MJPEG into the canvas (patch on gst-plugins-good 1.22.9)
 - `patches/gst1-plugins-good/0002-...`: the query, canvas `S_FMT`, `S_SELECTION`, import of the downstream pool
@@ -69,6 +79,7 @@ extra caps. Cells that overlap are rejected when the pad properties are set (a l
   `SOURCE_CHANGE` restarts CAPTURE), one small `GstBuffer` with the `nucanvas-cell` meta per decoded frame.
 - Board tests: 1, 2, 4 MJPEG sources; `mixed.mjpg` in one cell; cells bit-exact against the `t_canvas` output; `nucanvas` property
   `dump-file` writes the canvas for `cmp_canvas.sh`.
+- Kernel: COMPOSE set before `REQBUFS(DMABUF)` always means PP, size not snapped to the source (see T1 open item).
 - Pass: 4 MJPEG at the source rate or the VPU limit, no dmesg, same pixels as T13.
 
 #### T3 — H.264 into the canvas (patch on gst-plugins-bad 1.22.9)
