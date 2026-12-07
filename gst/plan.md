@@ -73,14 +73,40 @@ extra caps. Cells that overlap are rejected when the pad properties are set (a l
 - Still open for T2: kernel rule "COMPOSE set before `REQBUFS(DMABUF)` always means PP, size not snapped to the source" (T13 got
   1024x608 for a 1024x600 source because "requested == coded" stays native).
 
-#### T2 — MJPEG into the canvas (patch on gst-plugins-good 1.22.9)
-- `patches/gst1-plugins-good/0002-...`: the query, canvas `S_FMT`, `S_SELECTION`, import of the downstream pool
-  (`capture-io-mode=dmabuf-import` implied), COMPOSE re-applied after every CAPTURE restart (`S_FMT CAPTURE` resets it; JPEG
-  `SOURCE_CHANGE` restarts CAPTURE), one small `GstBuffer` with the `nucanvas-cell` meta per decoded frame.
-- Board tests: 1, 2, 4 MJPEG sources; `mixed.mjpg` in one cell; cells bit-exact against the `t_canvas` output; `nucanvas` property
-  `dump-file` writes the canvas for `cmp_canvas.sh`.
-- Kernel: COMPOSE set before `REQBUFS(DMABUF)` always means PP, size not snapped to the source (see T1 open item).
-- Pass: 4 MJPEG at the source rate or the VPU limit, no dmesg, same pixels as T13.
+#### T2 — MJPEG into the canvas (patch on gst-plugins-good 1.22.9) — DONE
+- `patches/gst1-plugins-good/0002-v4l2videodec-canvas-mode-...patch` (also a commit in the package tree `gst1-plugins-good-1.22.9`):
+  - `v4l2videodec` negotiate: asks downstream the custom query `nucanvas/cell`; if answered, `S_FMT CAPTURE` = canvas size, then
+    `S_SELECTION COMPOSE` = cell, io-mode forced to `dmabuf-import`, caps downstream = NV12 at the cell size. Negotiation runs again on
+    every CAPTURE restart (JPEG `SOURCE_CHANGE`), so the cell is re-applied after each restart.
+  - `v4l2object`: `canvas_mode` (canvas size, cell) in set_format: the video info is the cell, the left/top padding the cell offset (so the
+    pool buffers get a video meta that points at the cell); COMPOSE instead of `reset_compose_region`; no CROP on CAPTURE.
+  - Not answered (other downstream, `memory=system`): nothing changes (verified: the ordinary scaling path still bit exact).
+- nucanvas: sink pad answers `nucanvas/cell` (only with `memory=dumb`, the cell must be valid), marks the pad as canvas client, then
+  answers ALLOCATION with a pool whose buffers all wrap the one canvas dmabuf (video meta: NV12, cell size, offsets of the cell, stride
+  = canvas pitch). The decoder imports these on N V4L2 indices. The buffer the decoder pushes is such a pool buffer; the pad does not map or
+  convert it (`prepare_frame` skipped), the aggregator only does the timing. Deviation from the first idea: no `nucanvas-cell` meta, the
+  pad flag and the pool buffer are enough. Copy-mode upstreams never get the pool (they would draw into the canvas).
+- Tests (`tests/run_t2.sh` on the board, `tests/cmp_t2.sh` on the host; needs patched `libgstvideo4linux2.so`, 1.22.9): reference = the
+  same decoder + PP scale to the cell size without a canvas (bit exact required). a) one decoder, canvas = source size 1024x600;
+  b) four decoders 2x2, two sizes (1024x600, 1920x1080); c) two decoders + two `videotestsrc` (NV12, I420; copy mode) with gaps;
+  d) `memory=system` fallback; e) one stream that changes size twice (1024x600 -> 1280x720 -> 1920x1080 -> 1024x600). All 26 checks
+  PASS: final frame of every cell identical to the reference, gaps = `bg`.
+- Findings:
+  1. The sources need timestamps (a `GstVideoAggregator` rule): raw `filesrc ! jpegparse` has none ("Need timestamped buffers"), use
+     `avidemux` (AVI/MP4 from `vpu/v4l2/jpeg/build/mj`, `mixed.avi` made with ffmpeg `-c copy`) or a camera/RTSP source.
+  2. In-place writing means a dumped/displayed frame can be torn: the decoder runs ahead of the aggregator (about 3-4 frames, the
+     V4L2 buffers are queued at once) and rewrites the cell top to bottom while the canvas is read. Checked row by row
+     (>= 98 % of the rows are rows of the reference, 99.4-100 % measured) plus the final frame exact. A decoder-ahead of a few frames is
+     also a latency of that many frames. To measure and, if needed, limit in T5 (min buffers of the pool).
+  3. No kernel change was needed for a cell that is not the source size (the "COMPOSE before REQBUFS means PP" rule of T1 only matters
+     for a cell of exactly the source size).
+  4. A cell of exactly the source size (1:1 PP, height not a multiple of 16: 1024x600, 1920x1080) is bit exact too
+     (`tests/repro_1to1_chroma.sh` + `tests/cmp_1to1_chroma.py`). Layout when comparing planes: the canvas buffer has chroma after `bh` =
+     `h` rounded up to 16 rows; the plain decode gst writes to `filesink` is a tight copy (chroma after `h` rows).
+  5. CMA is also used by the page cache: the big dump files filled it and the next decoder open failed with ENOMEM; the test script
+     syncs and drops caches between cases.
+  6. Board speed with four 1080p/600p decoders in one canvas: 120 frames in 6.2 s (`b`); the mixed case with two CPU-converted
+     copy-mode cells is slower (15.8 s), CPU conversion of copy mode is the bottleneck (T5).
 
 #### T3 — H.264 into the canvas (patch on gst-plugins-bad 1.22.9)
 - `v4l2codecs` allocates MMAP buffers only (`gstv4l2decoder.c`, `gstv4l2codecpool.c`): add a DMABUF CAPTURE path for the pool given

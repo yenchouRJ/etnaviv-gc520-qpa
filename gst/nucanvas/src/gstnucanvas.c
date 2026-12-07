@@ -39,6 +39,7 @@ struct _GstNuCanvasPad {
   GstVideoConverter *conv;
   GstVideoInfo conv_in;
   Rect conv_cell;
+  gboolean canvas_client;             /* a patched decoder writes into the canvas itself (canvas mode) */
   gpointer last_buf;                  /* key of the last converted frame */
   GstClockTime last_pts;
   gboolean have_prev;                 /* prev: where the cell was drawn last (to clear on move/release) */
@@ -238,10 +239,25 @@ gst_nucanvas_pad_finalize (GObject * object)
   G_OBJECT_CLASS (gst_nucanvas_pad_parent_class)->finalize (object);
 }
 
+/* canvas mode: the picture is already in the canvas, there is nothing to map or convert */
+static gboolean
+gst_nucanvas_pad_prepare_frame (GstVideoAggregatorPad * vpad, GstVideoAggregator * vagg, GstBuffer * buffer,
+    GstVideoFrame * prepared_frame)
+{
+  GstNuCanvasPad *pad = GST_NUCANVAS_PAD (vpad);
+
+  if (g_atomic_int_get (&pad->canvas_client))
+    return TRUE;
+  return GST_VIDEO_AGGREGATOR_PAD_CLASS (gst_nucanvas_pad_parent_class)->prepare_frame (vpad, vagg, buffer, prepared_frame);
+}
+
 static void
 gst_nucanvas_pad_class_init (GstNuCanvasPadClass * klass)
 {
   GObjectClass *go = G_OBJECT_CLASS (klass);
+  GstVideoAggregatorPadClass *vpc = GST_VIDEO_AGGREGATOR_PAD_CLASS (klass);
+
+  vpc->prepare_frame = gst_nucanvas_pad_prepare_frame;
   const GParamFlags f = G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS | GST_PARAM_MUTABLE_PLAYING | GST_PARAM_CONTROLLABLE;
 
   go->set_property = gst_nucanvas_pad_set_property;
@@ -315,6 +331,12 @@ draw_pad (GstNuCanvas * self, GstNuCanvasPad * pad)
   pad->prev = cell;
   pad->have_prev = TRUE;
 
+  if (g_atomic_int_get (&pad->canvas_client)) {
+    if (moved)
+      g_warning ("%s: cell of a decoder writing into the canvas changed, takes effect after the decoder restarts",
+          GST_OBJECT_NAME (pad));
+    return;
+  }
   if (!in || !cur)
     return;
   if (!moved && pad->last_buf == cur && pad->last_pts == GST_BUFFER_PTS (cur))
@@ -342,6 +364,95 @@ draw_pad (GstNuCanvas * self, GstNuCanvasPad * pad)
 
   pad->last_buf = cur;
   pad->last_pts = GST_BUFFER_PTS (cur);
+}
+
+/* ---- buffer pool of a canvas-mode pad ---------------------------------------------------------------------- */
+
+/* Every buffer wraps the one canvas memory and carries a video meta of the pad's cell (offsets point at the cell,
+ * stride = canvas pitch), the way a decoder with a crop/compose rectangle describes its buffers. The patched decoder
+ * imports it as DMABUF CAPTURE buffer (many V4L2 indices, one dmabuf). */
+#define GST_TYPE_NUCANVAS_POOL (gst_nucanvas_pool_get_type ())
+G_DECLARE_FINAL_TYPE (GstNuCanvasPool, gst_nucanvas_pool, GST, NUCANVAS_POOL, GstBufferPool)
+
+struct _GstNuCanvasPool {
+  GstBufferPool parent;
+  GstMemory *mem;
+  guint pitch, bh;
+  gsize size;
+  Rect cell;
+};
+
+G_DEFINE_TYPE (GstNuCanvasPool, gst_nucanvas_pool, GST_TYPE_BUFFER_POOL);
+
+static const gchar **
+gst_nucanvas_pool_get_options (GstBufferPool * bpool)
+{
+  (void) bpool;
+  static const gchar *options[] = { GST_BUFFER_POOL_OPTION_VIDEO_META, NULL };
+  return options;
+}
+
+static gboolean
+gst_nucanvas_pool_set_config (GstBufferPool * bpool, GstStructure * config)
+{
+  GstNuCanvasPool *pool = (GstNuCanvasPool *) bpool;
+  GstCaps *caps;
+  guint size, min, max;
+
+  if (!gst_buffer_pool_config_get_params (config, &caps, &size, &min, &max))
+    return FALSE;
+  if (size > pool->size) {
+    GST_WARNING_OBJECT (pool, "requested size %u is larger than the canvas (%" G_GSIZE_FORMAT ")", size, pool->size);
+    return FALSE;
+  }
+  /* the buffer is always the whole canvas */
+  gst_buffer_pool_config_set_params (config, caps, pool->size, min, max);
+  return GST_BUFFER_POOL_CLASS (gst_nucanvas_pool_parent_class)->set_config (bpool, config);
+}
+
+static GstFlowReturn
+gst_nucanvas_pool_alloc_buffer (GstBufferPool * bpool, GstBuffer ** buffer, GstBufferPoolAcquireParams * params)
+{
+  GstNuCanvasPool *pool = (GstNuCanvasPool *) bpool;
+  (void) params;
+  gsize offs[GST_VIDEO_MAX_PLANES] = {
+    (gsize) pool->cell.y * pool->pitch + pool->cell.x,
+    (gsize) pool->pitch * pool->bh + (gsize) (pool->cell.y / 2) * pool->pitch + pool->cell.x
+  };
+  gint strides[GST_VIDEO_MAX_PLANES] = { pool->pitch, pool->pitch };
+  GstBuffer *b = gst_buffer_new ();
+
+  gst_buffer_append_memory (b, gst_memory_ref (pool->mem));
+  gst_buffer_add_video_meta_full (b, GST_VIDEO_FRAME_FLAG_NONE, GST_VIDEO_FORMAT_NV12, pool->cell.w, pool->cell.h, 2,
+      offs, strides);
+  *buffer = b;
+  return GST_FLOW_OK;
+}
+
+static void
+gst_nucanvas_pool_finalize (GObject * object)
+{
+  GstNuCanvasPool *pool = (GstNuCanvasPool *) object;
+
+  gst_memory_unref (pool->mem);
+  G_OBJECT_CLASS (gst_nucanvas_pool_parent_class)->finalize (object);
+}
+
+static void
+gst_nucanvas_pool_class_init (GstNuCanvasPoolClass * klass)
+{
+  GstBufferPoolClass *pc = GST_BUFFER_POOL_CLASS (klass);
+
+  G_OBJECT_CLASS (klass)->finalize = gst_nucanvas_pool_finalize;
+  pc->get_options = gst_nucanvas_pool_get_options;
+  pc->set_config = gst_nucanvas_pool_set_config;
+  pc->alloc_buffer = gst_nucanvas_pool_alloc_buffer;
+}
+
+static void
+gst_nucanvas_pool_init (GstNuCanvasPool * pool)
+{
+  (void) pool;
 }
 
 /* ---- element class ----------------------------------------------------------------------------------------- */
@@ -427,6 +538,30 @@ gst_nucanvas_sink_query (GstAggregator * agg, GstAggregatorPad * bpad, GstQuery 
   GstNuCanvasPad *pad = GST_NUCANVAS_PAD (bpad);
 
   switch (GST_QUERY_TYPE (query)) {
+    case GST_QUERY_CUSTOM:
+    {
+      /* "nucanvas/cell": a decoder asks where it may write. Only a dmabuf (dumb) canvas can be imported. */
+      GstStructure *st = gst_query_writable_structure (query);
+      Rect c;
+      const gchar *why = NULL;
+
+      if (!st || !gst_structure_has_name (st, "nucanvas/cell"))
+        return GST_AGGREGATOR_CLASS (gst_nucanvas_parent_class)->sink_query (agg, bpad, query);
+      if (!self->mapped || self->mem_type != NUCANVAS_MEM_DUMB) {
+        GST_INFO_OBJECT (pad, "cell query: canvas is not a dmabuf (memory=dumb needed), copy mode");
+        return FALSE;
+      }
+      c = pad_cell (pad, self);
+      if (!rect_valid (&c, self->width, self->height, &why)) {
+        GST_WARNING_OBJECT (pad, "cell query: %s", why);
+        return FALSE;
+      }
+      gst_structure_set (st, "canvas-w", G_TYPE_INT, self->width, "canvas-h", G_TYPE_INT, self->height,
+          "x", G_TYPE_INT, c.x, "y", G_TYPE_INT, c.y, "w", G_TYPE_INT, c.w, "h", G_TYPE_INT, c.h, NULL);
+      g_atomic_int_set (&pad->canvas_client, TRUE);
+      GST_INFO_OBJECT (pad, "canvas mode: cell %d,%d %dx%d in %dx%d", c.x, c.y, c.w, c.h, self->width, self->height);
+      return TRUE;
+    }
     case GST_QUERY_CAPS:
     {
       GstCaps *filter, *tmpl, *res, *pref = NULL;
@@ -470,6 +605,41 @@ gst_nucanvas_sink_query (GstAggregator * agg, GstAggregatorPad * bpad, GstQuery 
     default:
       return GST_AGGREGATOR_CLASS (gst_nucanvas_parent_class)->sink_query (agg, bpad, query);
   }
+}
+
+/* canvas mode: offer the pool that hands the decoder buffers wrapping the canvas; every other upstream (copy mode)
+ * must not get it, it would draw into the canvas */
+static gboolean
+gst_nucanvas_propose_allocation (GstAggregator * agg, GstAggregatorPad * bpad, GstQuery * decide_query, GstQuery * query)
+{
+  GstNuCanvas *self = (GstNuCanvas *) agg;
+  GstNuCanvasPad *pad = GST_NUCANVAS_PAD (bpad);
+  gboolean ret = GST_AGGREGATOR_CLASS (gst_nucanvas_parent_class)->propose_allocation (agg, bpad, decide_query, query);
+
+  if (g_atomic_int_get (&pad->canvas_client) && self->mapped) {
+    GstNuCanvasPool *pool = g_object_new (GST_TYPE_NUCANVAS_POOL, NULL);
+    GstStructure *config;
+    GstCaps *caps;
+
+    pool->mem = gst_memory_ref (self->canvas.mem);
+    pool->pitch = self->canvas.pitch;
+    pool->bh = self->canvas.bh;
+    pool->size = self->canvas.size;
+    pool->cell = pad_cell (pad, self);
+
+    gst_query_parse_allocation (query, &caps, NULL);
+    config = gst_buffer_pool_get_config (GST_BUFFER_POOL (pool));
+    gst_buffer_pool_config_set_params (config, caps, pool->size, 2, 0);
+    gst_buffer_pool_config_add_option (config, GST_BUFFER_POOL_OPTION_VIDEO_META);
+    if (!gst_buffer_pool_set_config (GST_BUFFER_POOL (pool), config)) {
+      gst_object_unref (pool);
+      return ret;
+    }
+    gst_query_add_allocation_pool (query, GST_BUFFER_POOL (pool), pool->size, 2, 0);
+    gst_object_unref (pool);
+    ret = TRUE;
+  }
+  return ret;
 }
 
 static gboolean
@@ -623,6 +793,7 @@ gst_nucanvas_class_init (GstNuCanvasClass * klass)
   ac->start = gst_nucanvas_start;
   ac->stop = gst_nucanvas_stop;
   ac->sink_query = gst_nucanvas_sink_query;
+  ac->propose_allocation = gst_nucanvas_propose_allocation;
   vc->update_caps = gst_nucanvas_update_caps;
   vc->create_output_buffer = gst_nucanvas_create_output_buffer;
   vc->aggregate_frames = gst_nucanvas_aggregate_frames;
