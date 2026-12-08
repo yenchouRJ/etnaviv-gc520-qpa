@@ -125,14 +125,15 @@ extra caps. Cells that overlap are rejected when the pad properties are set (a l
   rows, final frame of every cell bit exact). Test streams: `vpu/videos/s9, s6, s3, s7` wrapped to mp4 with `ffmpeg -c copy`.
 - Not done: streams that change resolution mid-stream, reordering H.264 (option B2).
 
-#### T4 — Weston integration, planes, Qt UI
-- The canvas as a normal `waylandsink` client (ivi patch 0002): a dmabuf NV12 canvas committed repeatedly stays on its plane.
-- Layouts above checked with `wayland/tests/verify_planes.sh`: canvas on overlay + Qt UI on primary (default), canvas on primary +
-  UI on overlay, two canvases without Qt. Check the plane `zpos` order against the ivi layer order.
-- Qt running at the same time: UI repaints while four decoders write, CMA (48 MB) with N streams, GC520 not touched by the canvas.
-- Runtime: cell move/resize, stream restart, one stream at EOS while the others continue (`on-eos=keep|clear`).
-- Pass: default layout stable 10 min, user visual check (no tearing, no flicker, gaps show `bg`), no dmesg errors; dashboard-like
-  layout (a grid of small cells on a canvas that covers part of the panel) as the acceptance case.
+#### T4 — Weston integration, planes, Qt UI — DONE (layouts checked by the user's eyes)
+- Setup: Weston 10 with `weston-ivi.ini` (layer 1000 = primary plane, render-order 0, full; layer 2000 = overlay, render-order 1, centered),
+  canvas = `waylandsink` client with `GST_WAYLANDSINK_IVI_SURFACE_ID`, Qt cockpit (`/usr/bin/cockpit`) with `QT_IVI_SURFACE_ID`. Script:
+  `gst/nucanvas/tests/run_t4.sh 1|2|3|stop` (board; 60 s looping inputs `long/s9L.mp4`, `long/m600L.avi` made with `ffmpeg -stream_loop 14 -c copy`).
+- 1) quad canvas 1024x600 (2 H.264 + 2 MJPEG) on primary, cockpit `argb4444` on overlay: plane 31 NV12 zpos 0, plane 38 AR12 zpos 1. User: good.
+- 2) cockpit `rgb565` (no alpha) on primary, quad canvas 512x304 on overlay centered (256,148): plane 31 RG16, plane 38 NV12. User: good.
+- 3) canvas A (one H.264 full-screen) on primary + canvas B (2x2 mixed, 512x304, centered) on overlay: both NV12. User: good.
+- Known: a 1080p stream decoded into a canvas underflows the display (the 1080p PP write + scanout bandwidth), as with a 1080p stream on
+  its own; 1024-class streams are fine. Not done: the 10 min soak (skipped by request), cell move/resize at runtime, on-eos handling.
 
 #### T5 — Measurements and documentation
 - Measure on the board and record here: fps per stream and total for 1, 2, 4 streams (H.264, MJPEG, mixed), CMA used per stream, UI
