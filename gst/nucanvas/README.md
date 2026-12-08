@@ -32,6 +32,8 @@ Canvas mode (zero copy)
   `videotestsrc`, an unpatched decoder, `memory=system`) is copy mode; both can be mixed in one canvas.
 - H.264: `filesrc ! qtdemux ! h264parse ! v4l2slh264dec ! c.sink_0` with the patched gst-plugins-bad (`../../patches/gst1-plugins-bad/0007-*`); streams with
   B-frames/output reordering are refused. The dumb canvas has some slack after the NV12 data (decoder motion vector area).
+- Pad `on-eos=keep|clear`: what the cell shows after its stream ended. Cells of copy-mode streams can be moved/resized while playing;
+  a decoder cell (canvas mode) cannot (change rejected), restart that stream instead.
 - The decoder asks the sink pad `nucanvas/cell` (custom query: canvas size, cell) and imports the pad's ALLOCATION pool (buffers that all
   wrap the one canvas dmabuf). Sources need timestamps (GstVideoAggregator rule), e.g. from `avidemux`.
 - The decoders write while the canvas is displayed: a frame can be torn inside a cell, and a decoder runs a few frames ahead.

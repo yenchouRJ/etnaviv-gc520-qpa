@@ -25,3 +25,4 @@ shared_library('gstnucanvas',
   install_dir : join_paths(get_option('libdir'), 'gstreamer-1.0'))
 
 executable('t_pads', 'tests/t_pads.c', dependencies : [gst_dep], build_by_default : true, install : false)
+executable('t_runtime', 'tests/t_runtime.c', dependencies : [gst_dep], build_by_default : true, install : false)

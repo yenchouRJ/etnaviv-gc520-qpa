@@ -133,7 +133,12 @@ extra caps. Cells that overlap are rejected when the pad properties are set (a l
 - 2) cockpit `rgb565` (no alpha) on primary, quad canvas 512x304 on overlay centered (256,148): plane 31 RG16, plane 38 NV12. User: good.
 - 3) canvas A (one H.264 full-screen) on primary + canvas B (2x2 mixed, 512x304, centered) on overlay: both NV12. User: good.
 - Known: a 1080p stream decoded into a canvas underflows the display (the 1080p PP write + scanout bandwidth), as with a 1080p stream on
-  its own; 1024-class streams are fine. Not done: the 10 min soak (skipped by request), cell move/resize at runtime, on-eos handling.
+  its own; 1024-class streams are fine. The 10 min soak is dropped (by decision).
+- Runtime behaviour (`tests/t_runtime.c`, board, all PASS): copy-mode cells move and resize while playing (old place painted `bg`, new
+  place shows the picture at the new size; overlapping/outside changes are rejected); a cell written by a decoder (canvas mode) refuses a
+  move/resize (warning, value unchanged) because its CAPTURE setup (S_FMT/COMPOSE) is fixed; a decoder cell is moved by restarting
+  that stream. Pad property `on-eos=keep|clear` (default keep): after EOS the cell keeps the last picture, or is painted `bg` once;
+  works for copy and decoder cells, the other cells continue.
 
 #### T5 — Measurements and documentation
 - Measure on the board and record here: fps per stream and total for 1, 2, 4 streams (H.264, MJPEG, mixed), CMA used per stream, UI

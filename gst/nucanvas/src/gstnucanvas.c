@@ -44,9 +44,26 @@ struct _GstNuCanvasPad {
   GstClockTime last_pts;
   gboolean have_prev;                 /* prev: where the cell was drawn last (to clear on move/release) */
   Rect prev;
+  gint on_eos;                        /* property: ON_EOS_KEEP / ON_EOS_CLEAR */
+  gboolean eos_cleared;
 };
 
-enum { PAD_PROP_0, PAD_PROP_XPOS, PAD_PROP_YPOS, PAD_PROP_WIDTH, PAD_PROP_HEIGHT };
+enum { PAD_PROP_0, PAD_PROP_XPOS, PAD_PROP_YPOS, PAD_PROP_WIDTH, PAD_PROP_HEIGHT, PAD_PROP_ON_EOS };
+enum { ON_EOS_KEEP, ON_EOS_CLEAR };
+
+static GType
+gst_nucanvas_on_eos_get_type (void)
+{
+  static GType t = 0;
+  static const GEnumValue v[] = {
+    { ON_EOS_KEEP, "keep the last picture in the cell", "keep" },
+    { ON_EOS_CLEAR, "paint the cell with the background colour", "clear" },
+    { 0, NULL, NULL }
+  };
+  if (!t)
+    t = g_enum_register_static ("GstNuCanvasOnEos", v);
+  return t;
+}
 
 G_DEFINE_TYPE (GstNuCanvasPad, gst_nucanvas_pad, GST_TYPE_VIDEO_AGGREGATOR_PAD);
 
@@ -182,7 +199,7 @@ gst_nucanvas_pad_set_property (GObject * object, guint id, const GValue * value,
 {
   GstNuCanvasPad *pad = GST_NUCANVAS_PAD (object);
   GstNuCanvas *self = (GstNuCanvas *) gst_pad_get_parent_element (GST_PAD (pad));
-  gint v = g_value_get_int (value);
+  gint v = id == PAD_PROP_ON_EOS ? 0 : g_value_get_int (value);
   gint nx = pad->xpos, ny = pad->ypos, nw = pad->width, nh = pad->height;
   const gchar *why = NULL;
 
@@ -191,7 +208,15 @@ gst_nucanvas_pad_set_property (GObject * object, guint id, const GValue * value,
     case PAD_PROP_YPOS: ny = v; break;
     case PAD_PROP_WIDTH: nw = v; break;
     case PAD_PROP_HEIGHT: nh = v; break;
+    case PAD_PROP_ON_EOS: g_atomic_int_set (&pad->on_eos, g_value_get_enum (value)); goto out;
     default: G_OBJECT_WARN_INVALID_PROPERTY_ID (object, id, pspec); goto out;
+  }
+
+  /* a decoder that writes into the canvas has its cell fixed in its CAPTURE setup (S_FMT/COMPOSE): it cannot follow */
+  if (g_atomic_int_get (&pad->canvas_client)) {
+    g_warning ("%s: rejected %s=%d: the cell of a decoder writing into the canvas cannot change while it runs",
+        GST_OBJECT_NAME (pad), pspec->name, v);
+    goto out;
   }
 
   /* gst-launch applies the pad properties in no fixed order, so a half-set cell is not checked before the pipeline
@@ -224,6 +249,7 @@ gst_nucanvas_pad_get_property (GObject * object, guint id, GValue * value, GPara
     case PAD_PROP_YPOS: g_value_set_int (value, pad->ypos); break;
     case PAD_PROP_WIDTH: g_value_set_int (value, pad->width); break;
     case PAD_PROP_HEIGHT: g_value_set_int (value, pad->height); break;
+    case PAD_PROP_ON_EOS: g_value_set_enum (value, g_atomic_int_get (&pad->on_eos)); break;
     default: G_OBJECT_WARN_INVALID_PROPERTY_ID (object, id, pspec); break;
   }
   GST_OBJECT_UNLOCK (pad);
@@ -272,6 +298,9 @@ gst_nucanvas_pad_class_init (GstNuCanvasPadClass * klass)
       g_param_spec_int ("width", "Width", "Cell width, multiple of 8 (0 = whole canvas)", 0, G_MAXINT16, 0, f));
   g_object_class_install_property (go, PAD_PROP_HEIGHT,
       g_param_spec_int ("height", "Height", "Cell height, even (0 = whole canvas)", 0, G_MAXINT16, 0, f));
+  g_object_class_install_property (go, PAD_PROP_ON_EOS,
+      g_param_spec_enum ("on-eos", "On EOS", "What the cell shows after its stream ended", gst_nucanvas_on_eos_get_type (), ON_EOS_KEEP,
+          G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS | GST_PARAM_MUTABLE_PLAYING));
 }
 
 static void
@@ -324,6 +353,19 @@ draw_pad (GstNuCanvas * self, GstNuCanvasPad * pad)
   guint8 *base = self->canvas.data;
   gsize ysz = (gsize) self->canvas.pitch * self->canvas.bh;
 
+  if (gst_aggregator_pad_is_eos (GST_AGGREGATOR_PAD (pad)) && g_atomic_int_get (&pad->on_eos) == ON_EOS_CLEAR) {
+    /* the stream is over: show the background once, then leave the cell alone */
+    if (!pad->eos_cleared) {
+      fill_rect (self, &cell);
+      pad->eos_cleared = TRUE;
+      pad->last_buf = NULL;
+    }
+    pad->prev = cell;
+    pad->have_prev = TRUE;
+    return;
+  }
+  pad->eos_cleared = FALSE;
+
   if (moved) {
     fill_rect (self, &pad->prev);
     pad->last_buf = NULL;
@@ -331,12 +373,8 @@ draw_pad (GstNuCanvas * self, GstNuCanvasPad * pad)
   pad->prev = cell;
   pad->have_prev = TRUE;
 
-  if (g_atomic_int_get (&pad->canvas_client)) {
-    if (moved)
-      g_warning ("%s: cell of a decoder writing into the canvas changed, takes effect after the decoder restarts",
-          GST_OBJECT_NAME (pad));
+  if (g_atomic_int_get (&pad->canvas_client))
     return;
-  }
   if (!in || !cur)
     return;
   if (!moved && pad->last_buf == cur && pad->last_pts == GST_BUFFER_PTS (cur))
