@@ -1,5 +1,5 @@
 /* T4: cells moved/resized while playing (copy mode), a canvas-mode (decoder) cell refuses to move, on-eos=keep|clear.
- * Board, needs ../m_1024x600.avi and libgstnucanvas.so + patched v4l2 plugin in GST_PLUGIN_PATH. exit 0 = all pass. */
+ * Board: cd /mnt/vc8k/canvas/nuc; GST_PLUGIN_PATH=$PWD ./t_runtime   (needs ../m_1024x600.avi and libgstnucanvas.so + patched v4l2 plugin there). exit 0 = all pass. */
 #include <stdio.h>
 #include <string.h>
 #include <gst/gst.h>
@@ -125,11 +125,12 @@ main (int argc, char **argv)
       "videotestsrc is-live=true num-buffers=60 pattern=smpte ! video/x-raw,format=NV12,width=256,height=144,framerate=30/1 ! c.sink_2 "
       "%s ! c.sink_3 %s ! c.sink_4", V, V);
   pipe_ = gst_parse_launch (d, &err);
-  if (!pipe_) {
-    printf ("FAIL parse: %s\n", err->message);
+  canvas = pipe_ ? gst_bin_get_by_name (GST_BIN (pipe_), "c") : NULL;
+  if (!canvas) {
+    printf ("FAIL parse: %s (GST_PLUGIN_PATH must contain libgstnucanvas.so and the patched v4l2 plugin)\n",
+        err ? err->message : "?");
     return 1;
   }
-  canvas = gst_bin_get_by_name (GST_BIN (pipe_), "c");
   src = gst_element_get_static_pad (canvas, "src");
   gst_pad_add_probe (src, GST_PAD_PROBE_TYPE_BUFFER, probe, NULL, NULL);
   loop = g_main_loop_new (NULL, FALSE);
