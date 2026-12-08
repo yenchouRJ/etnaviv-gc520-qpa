@@ -508,7 +508,12 @@ gst_nucanvas_create_output_buffer (GstVideoAggregator * vagg, GstBuffer ** outbu
 
   /* one new buffer (own timestamps) around the one canvas memory, every frame */
   b = gst_buffer_new ();
-  gst_buffer_append_memory (b, gst_memory_ref (self->canvas.mem));
+  /* downstream sees the NV12 part only; the slack of a dumb canvas (decoder motion vector area) stays hidden */
+  {
+    gsize nv12 = (gsize) self->canvas.pitch * self->canvas.bh * 3 / 2;
+    gst_buffer_append_memory (b, nv12 < self->canvas.size ?
+        gst_memory_share (self->canvas.mem, 0, nv12) : gst_memory_ref (self->canvas.mem));
+  }
   gst_buffer_add_video_meta_full (b, GST_VIDEO_FRAME_FLAG_NONE, GST_VIDEO_FORMAT_NV12, self->width, self->height, 2,
       offs, strides);
   *outbuf = b;

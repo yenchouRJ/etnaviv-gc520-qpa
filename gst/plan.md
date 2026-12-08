@@ -118,7 +118,7 @@ extra caps. Cells that overlap are rejected when the pad properties are set (a l
   does not say (no VUI restriction, not baseline, poc type != 2) it only warns and assumes decode order = output order.
 - Finding: the kernel's S_FMT for the stateless H.264 CAPTURE adds the motion vector area (w*h/4 + 32) to `sizeimage` whenever the
   requested size equals the coded size (the PP is judged off at S_FMT time, COMPOSE comes later); the imported dmabuf must be that big
-  (`invalid dmabuf length`). nucanvas now allocates `bh/4 + 8` rows of slack after the NV12 data in a dumb canvas (about 16 %). A kernel
+  (`invalid dmabuf length`). nucanvas now allocates `bh/4 + 8` rows of slack after the NV12 data in a dumb canvas (about 16 %; only the stateless codecs need it, the JPEG path never adds the mv area; downstream gets the output buffer trimmed to the NV12 size). A kernel
   fix (skip the mv area when COMPOSE is set before REQBUFS) would make the slack unnecessary.
 - Tests: `tests/run_t3.sh` (board) + `tests/cmp_t3.sh` (host): a) one stream, b) four H.264 (1024x600, 1080p, 640x480, 1024x600),
   c) two H.264 + two MJPEG, d) B-frame stream refused. References = same decoder, PP scaled to the cell. All PASS (rows are reference
