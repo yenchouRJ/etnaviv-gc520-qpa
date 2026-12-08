@@ -1,7 +1,7 @@
 # nucanvas
 
 GStreamer element that places several video streams into one shared NV12 canvas (one memory, written in place, pushed at
-`fps`). Plan and design: `../plan.md`. Status: T1 (copy mode) and T2 (MJPEG) and T3 (H.264) canvas mode done.
+`fps`). Plan and design: `../plan.md`. Status: copy mode, MJPEG and H.264 canvas mode, Weston layouts, measurements done (T1-T5).
 
 ```
 gst-launch-1.0 nucanvas name=c width=1024 height=608 bg=0x203040 \
@@ -48,3 +48,20 @@ ninja -C build            # libgstnucanvas.so, t_pads
 Run on the target with `GST_PLUGIN_PATH=<dir of libgstnucanvas.so>`.
 Tests (target + host): `tests/run_t2.sh` / `tests/cmp_t2.sh` (canvas mode, needs the patched v4l2 plugin); `tests/run_t1.sh` on the board, copy `out/` back, `tests/cmp_t1.sh out` on the host (needs numpy, ffmpeg);
 `t_pads` (runtime pad add/remove/reject).
+
+Command lines (decoder branches, `V` = `filesrc location=a.mp4 ! qtdemux ! h264parse ! v4l2slh264dec`, `M` = `filesrc location=a.avi ! avidemux ! jpegparse ! v4l2jpegdec`)
+- MJPEG: `gst-launch-1.0 nucanvas name=c width=1024 height=608 memory=dumb sink_0::xpos=0 sink_0::ypos=0 sink_0::width=512 sink_0::height=304 ... c. ! fakesink sync=true  $M ! c.sink_0 ...`
+- H.264: same with `$V`; mixed: any branch per pad.
+- On the Weston overlay or primary plane: end with `c. ! waylandsink` and pick the layer with `GST_WAYLANDSINK_IVI_SURFACE_ID=<id>`
+  (layer 1000 = primary, 2000 = overlay in `patches/weston/weston-ivi.ini`); `tests/run_t4.sh 1|2|3` has the three tested layouts.
+
+Measured (board, 1024x600 streams, `tests/run_t5.sh`): the VPU is serial, total ~160-230 fps of 1024x600 split over the streams
+(4 streams: 40-48 fps each), CPU about 85 % idle, CMA ~20 MB (1 stream) to ~45 MB (4 H.264). Details in `../plan.md` T5.
+
+Built and tested with gst 1.22.9 (target) and 1.24.2 (host build); the decoder patches are for 1.22.9 only. Kernel 6.6.93.
+
+Open items
+- Buildroot package for nucanvas; the decoder patches into the gst1-plugins-good/bad packages.
+- Kernel: skip the motion vector area in S_FMT when COMPOSE follows, then the canvas slack (`bh/4 + 8` rows) goes away.
+- 1080p stream into a canvas underflows the display (bandwidth); streams changing resolution mid-stream; reordering (B-frame) H.264.
+- A decoder cell cannot be moved while running; UI repaint cost with the previews not measured.

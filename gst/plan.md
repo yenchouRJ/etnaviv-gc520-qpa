@@ -140,12 +140,33 @@ extra caps. Cells that overlap are rejected when the pad properties are set (a l
   that stream. Pad property `on-eos=keep|clear` (default keep): after EOS the cell keeps the last picture, or is painted `bg` once;
   works for copy and decoder cells, the other cells continue.
 
-#### T5 — Measurements and documentation
-- Measure on the board and record here: fps per stream and total for 1, 2, 4 streams (H.264, MJPEG, mixed), CMA used per stream, UI
-  repaint cost with the previews running. These are the documented limits (the VPU is serial).
-- `./gst/nucanvas/README.md`: the one-line command for MJPEG, H.264, mixed, canvas on overlay and on primary; pad properties; the
-  restrictions (no overlapping cells, no reordering H.264, alignment of cells); the gst versions it was built and tested with.
-- Open items go to `MA35D1_Graphics/TODO.md` (porting, packaging, dashboard).
+#### T5 — Measurements and documentation — DONE
+- Script `nucanvas/tests/run_t5.sh` (board, Weston stopped): canvas 1024x608 `memory=dumb`, sink `fpsdisplaysink sync=false` (free running), whole
+  1800-frame files `long/s9L.mp4` (H.264 1024x600) and `long/m600L.avi` (MJPEG 1024x600) played to EOS. 1 stream = full canvas, 2 = side
+  by side 512x608, 4 = 2x2 512x304. The aggregator waits for all pads, so canvas fps = fps of each stream.
+
+  | case | fps per stream | total fps | CMA used (MB) | cpu idle |
+  |---|---|---|---|---|
+  | H.264 x1 | 228 | 228 | 18 | 87 % |
+  | H.264 x2 | 95 | 190 | 27 | 90 % |
+  | H.264 x4 | 46 | 185 | 44 | 91 % |
+  | MJPEG x1 | 231 | 231 | 26 | 76 % |
+  | MJPEG x2 | 82 | 164 | 21 | 85 % |
+  | MJPEG x4 | 40 | 161 | 26 | 85 % |
+  | H.264 + MJPEG | 97 | 194 | 26 | 83 % |
+  | 2 H.264 + 2 MJPEG | 48 | 193 | 35 | 85 % |
+
+- Reading: the VPU is serial, so the total is about constant (H.264 ~185-230, MJPEG ~160-230 fps of 1024x600) and each stream gets total/N;
+  4 streams still run above 30 fps (40-48). The CPU is idle (76-91 %), canvas mode costs no copy. The earlier mixed test with two
+  CPU-converted copy cells was the slow case (15.8 s for 120 frames, see T2 finding 6): copy mode is the bottleneck, not the VPU.
+- CMA: the number is `CmaFree` before the run minus its minimum during it; it is approximate (+-10 MB, the page cache shares the CMA and
+  is dropped before each sample). Rule of thumb: ~20 MB for one stream, ~45 MB for four H.264 streams (decoder reference and bitstream
+  buffers dominate; the canvas itself is ~1 MB). `CMA_SIZE_MBYTES=48` is enough for 1024-class streams only if the page cache is kept
+  out; 96 MB board runs fine.
+- Not measured: UI repaint cost with the previews running (needs the Weston layouts of T4; they ran without visible stutter).
+- README has the command lines, pad properties and restrictions. Open items for the porting/packaging (Buildroot package for nucanvas,
+  decoder patches in the packages, optional `slack` property, kernel skip of the mv area, 1080p display underflow, resolution change
+  mid-stream, reordering H.264) are listed in the README "Open items".
 
 ## Risks
 | # | Risk | Mitigation |
