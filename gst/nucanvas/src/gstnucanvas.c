@@ -385,6 +385,9 @@ draw_pad (GstNuCanvas * self, GstNuCanvasPad * pad)
     if (pad->conv)
       gst_video_converter_free (pad->conv);
     gst_video_info_set_format (&out, GST_VIDEO_FORMAT_NV12, cell.w, cell.h);
+    /* gst >= 1.22.10 asserts that both sides have the same frame rate */
+    out.fps_n = in->info.fps_n;
+    out.fps_d = in->info.fps_d;
     pad->conv = gst_video_converter_new (&in->info, &out,
         gst_structure_new ("config", GST_VIDEO_CONVERTER_OPT_DITHER_METHOD, GST_TYPE_VIDEO_DITHER_METHOD, GST_VIDEO_DITHER_NONE, NULL));
     pad->conv_in = in->info;
