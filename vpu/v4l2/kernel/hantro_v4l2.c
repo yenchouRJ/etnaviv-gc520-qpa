@@ -1112,6 +1112,7 @@ void hantro_jpeg_source_change(struct hantro_ctx *ctx, u32 w, u32 h)
 static int vidioc_subscribe_event(struct v4l2_fh *fh, const struct v4l2_event_subscription *sub)
 {
 	struct hantro_ctx *ctx = container_of(fh, struct hantro_ctx, fh);
+	int ret;
 
 	switch (sub->type) {
 	case V4L2_EVENT_EOS:
@@ -1119,10 +1120,22 @@ static int vidioc_subscribe_event(struct v4l2_fh *fh, const struct v4l2_event_su
 	case V4L2_EVENT_SOURCE_CHANGE:
 		if (ctx->is_encoder)
 			return -EINVAL;
-		return v4l2_src_change_event_subscribe(fh, sub);
+		ret = v4l2_src_change_event_subscribe(fh, sub);
+		if (!ret)
+			ctx->jpeg_src_chg_sub = true;
+		return ret;
 	default:
 		return v4l2_ctrl_subscribe_event(fh, sub);
 	}
+}
+
+static int vidioc_unsubscribe_event(struct v4l2_fh *fh, const struct v4l2_event_subscription *sub)
+{
+	struct hantro_ctx *ctx = container_of(fh, struct hantro_ctx, fh);
+
+	if (sub->type == V4L2_EVENT_SOURCE_CHANGE || sub->type == V4L2_EVENT_ALL)
+		ctx->jpeg_src_chg_sub = false;
+	return v4l2_event_unsubscribe(fh, sub);
 }
 
 const struct v4l2_ioctl_ops hantro_ioctl_ops = {
@@ -1147,7 +1160,7 @@ const struct v4l2_ioctl_ops hantro_ioctl_ops = {
 	.vidioc_expbuf = v4l2_m2m_ioctl_expbuf,
 
 	.vidioc_subscribe_event = vidioc_subscribe_event,
-	.vidioc_unsubscribe_event = v4l2_event_unsubscribe,
+	.vidioc_unsubscribe_event = vidioc_unsubscribe_event,
 
 	.vidioc_streamon = v4l2_m2m_ioctl_streamon,
 	.vidioc_streamoff = v4l2_m2m_ioctl_streamoff,
@@ -1305,6 +1318,8 @@ static void hantro_buf_queue(struct vb2_buffer *vb)
 		u32 w, h;
 
 		if (vb2_is_streaming(v4l2_m2m_get_dst_vq(ctx->fh.m2m_ctx)))
+			ctx->jpeg_initial_evt = false;
+		else if (!ctx->jpeg_src_chg_sub)
 			ctx->jpeg_initial_evt = false;
 		else if (!hantro_jpeg_dec_peek(vb, &w, &h)) {
 			ctx->jpeg_initial_evt = false;

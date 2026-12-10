@@ -466,6 +466,12 @@ int hantro_g1_jpeg_dec_run(struct hantro_ctx *ctx)
 	}
 	if (ALIGN(hdr.width, MB_DIM) != ctx->src_fmt.width ||
 	    ALIGN(hdr.height, MB_DIM) != ctx->src_fmt.height) {
+		/* a client that does not follow the source change flow gets the plain error */
+		if (!ctx->jpeg_src_chg_sub) {
+			vpu_err("JPEG: %ux%u does not match the OUTPUT format %ux%u\n",
+				hdr.width, hdr.height, ctx->src_fmt.width, ctx->src_fmt.height);
+			return -EINVAL;
+		}
 		/* new size in the stream: tell userspace, keep the buffers queued */
 		hantro_jpeg_source_change(ctx, hdr.width, hdr.height);
 		return -EAGAIN;

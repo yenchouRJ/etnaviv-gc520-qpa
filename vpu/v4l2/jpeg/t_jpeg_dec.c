@@ -1,7 +1,7 @@
 /*
  * t_jpeg_dec — decode JPEG files with the Hantro JPEG decoder (V4L2 mem2mem, no gstreamer).
  *
- *   t_jpeg_dec [-d /dev/videoN] [-f nv12|xrgb|rgb565] [-s WxH] [-n loops] [-o outdir] [-x | -E] img.jpg...
+ *   t_jpeg_dec [-d /dev/videoN] [-f nv12|xrgb|rgb565] [-s WxH] [-n loops] [-o outdir] [-x | -E | -M] img.jpg...
  *
  *   -s WxH   scale to WxH on the CAPTURE side (PP scaler); default: the picture size
  *   -n N     decode each image N times (timing; the last result is written)
@@ -9,6 +9,8 @@
  *            dir/<name>.size ("W H CW CH": CAPTURE buffer size, visible rectangle)
  *   -x       the image is expected to be rejected: pass when the job fails cleanly (error flag /
  *            ioctl error), fail when it decodes or hangs
+ *   -M       OUTPUT format 16 pixels wider than the picture, no event subscription: a client
+ *            outside the source change flow must get a job error, not a stall (use with -x)
  *   -E       SOURCE_CHANGE test: all images go through ONE fd in the given order, like a stream.
  *            The OUTPUT format starts as 64x64; CAPTURE is set up only after the event, and again
  *            after every size change (drain to LAST, STREAMOFF, G_FMT, REQBUFS, STREAMON).
@@ -32,6 +34,8 @@
 #include <linux/videodev2.h>
 
 #define TMO_MS 5000
+
+static int out_mismatch;
 
 static double now_ms(void)
 {
@@ -150,7 +154,7 @@ static int decode(const char *dev, const char *path, unsigned fmt, const char *e
 	}
 
 	fo.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
-	fo.fmt.pix_mp.width = w;
+	fo.fmt.pix_mp.width = w + (out_mismatch ? 16 : 0);
 	fo.fmt.pix_mp.height = h;
 	fo.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_JPEG;
 	fo.fmt.pix_mp.num_planes = 1;
@@ -689,7 +693,7 @@ int main(int argc, char **argv)
 	unsigned fmt = V4L2_PIX_FMT_NV12, sw = 0, sh = 0;
 	int loops = 1, expect_fail = 0, rc = 0, c, events = 0;
 
-	while ((c = getopt(argc, argv, "d:f:s:n:o:xE")) != -1) {
+	while ((c = getopt(argc, argv, "d:f:s:n:o:xEM")) != -1) {
 		switch (c) {
 		case 'd': dev = optarg; break;
 		case 'f':
@@ -704,11 +708,12 @@ int main(int argc, char **argv)
 		case 'o': outdir = optarg; break;
 		case 'x': expect_fail = 1; break;
 		case 'E': events = 1; break;
+		case 'M': out_mismatch = 1; break;
 		default: return 2;
 		}
 	}
 	if (optind >= argc || loops < 1) {
-		fprintf(stderr, "usage: %s [-d dev] [-f nv12|xrgb|rgb565] [-s WxH] [-n loops] [-o outdir] [-x | -E] img.jpg...\n", argv[0]);
+		fprintf(stderr, "usage: %s [-d dev] [-f nv12|xrgb|rgb565] [-s WxH] [-n loops] [-o outdir] [-x | -E | -M] img.jpg...\n", argv[0]);
 		return 2;
 	}
 	if (events)
