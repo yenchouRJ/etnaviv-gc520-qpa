@@ -466,8 +466,7 @@ camera), and plain V4L2 apps that do not parse JPEG headers.
 #### T12 implementation (kernel synced to the build tree, to be board-tested after the rebuild)
 Modelled on `mxc-jpeg` (the stock `v4l2jpegdec` is known to work with it). Files: `hantro_v4l2.c`, `hantro_g1_jpeg_dec.c`,
 `hantro_drv.c`, `hantro.h`; the three objects pass `gcc -fsyntax-only` with the kernel flags.
-- Module parameter `hantro_vpu.jpeg_srcchg` (default 1, `/sys/module/hantro_vpu/parameters/jpeg_srcchg`): 0 gives the old behaviour
-  (no `DYN_RESOLUTION` flag, no event, a size mismatch is a job error). It is the A/B switch for risk R10.
+- The feature is always on (the debug module parameter `jpeg_srcchg` was dropped for deployment).
 - JPEG OUTPUT `ENUM_FMT` reports `V4L2_FMT_FLAG_DYN_RESOLUTION`; `vidioc_subscribe_event` (new) accepts `EOS` and `SOURCE_CHANGE` (decoder
   with the parameter on) and passes everything else to the control subscription (`v4l2_ctrl_subscribe_event` alone refused `EOS`).
 - Initial event: `REQBUFS(OUTPUT)` arms it; the first OUTPUT buffer queued while CAPTURE is not streaming is parsed in `buf_queue`
@@ -487,7 +486,7 @@ Modelled on `mxc-jpeg` (the stock `v4l2jpegdec` is known to work with it). Files
   1024x600). Then the gst cases with the flag on and off: `run_gst.sh` (stock `v4l2jpegdec`, scaled and RGB), MJPEG files (T11b),
   `showj.sh`; and an MJPEG file with a size change in the middle (ffmpeg concat). Regression: `run_jpeg.sh all`.
 
-#### T12 results (kernel #117, `jpeg_srcchg=1`)
+#### T12 results (kernel #117)
 - `run_jpeg.sh ev`: all PASS. One initial event for 3 equal images; none extra for 4:2:0/4:2:2/4:4:0 at the same size; the sequence
   1024x600, 1280x720, 1920x1080, 1024x600, 1000x563 gives 5 events and 4 `LAST` buffers, each image decodes at the right size
   (native, and XRGB scaled to 1024x600 where format and scale survive every change). No dmesg output.

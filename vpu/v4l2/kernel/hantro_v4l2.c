@@ -59,15 +59,6 @@ static void hantro_set_compose(struct hantro_ctx *ctx, const struct v4l2_rect *r
 static int hantro_set_fmt_cap(struct hantro_ctx *ctx,
 			      struct v4l2_pix_format_mplane *pix_mp);
 
-static bool jpeg_srcchg = true;
-module_param_named(jpeg_srcchg, jpeg_srcchg, bool, 0644);
-MODULE_PARM_DESC(jpeg_srcchg, "JPEG decoder: V4L2_EVENT_SOURCE_CHANGE and DYN_RESOLUTION (default 1)");
-
-bool hantro_jpeg_srcchg_enabled(void)
-{
-	return jpeg_srcchg;
-}
-
 static const struct hantro_fmt *
 hantro_get_formats(const struct hantro_ctx *ctx, unsigned int *num_fmts, bool need_postproc)
 {
@@ -303,8 +294,7 @@ static int vidioc_enum_fmt(struct file *file, void *priv,
 			continue;
 		if (j == f->index) {
 			f->pixelformat = fmt->fourcc;
-			if (!capture && !ctx->is_encoder && fmt->codec_mode == HANTRO_MODE_JPEG_DEC &&
-			    jpeg_srcchg)
+			if (!capture && !ctx->is_encoder && fmt->codec_mode == HANTRO_MODE_JPEG_DEC)
 				f->flags |= V4L2_FMT_FLAG_DYN_RESOLUTION;
 			return 0;
 		}
@@ -1115,7 +1105,7 @@ static int vidioc_subscribe_event(struct v4l2_fh *fh, const struct v4l2_event_su
 	case V4L2_EVENT_EOS:
 		return v4l2_event_subscribe(fh, sub, 2, NULL);
 	case V4L2_EVENT_SOURCE_CHANGE:
-		if (ctx->is_encoder || !jpeg_srcchg)
+		if (ctx->is_encoder)
 			return -EINVAL;
 		return v4l2_src_change_event_subscribe(fh, sub);
 	default:
@@ -1175,7 +1165,7 @@ hantro_queue_setup(struct vb2_queue *vq, unsigned int *num_buffers,
 		break;
 	case V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE:
 		pixfmt = &ctx->src_fmt;
-		ctx->jpeg_initial_evt = jpeg_srcchg && hantro_is_jpeg_dec(ctx);
+		ctx->jpeg_initial_evt = hantro_is_jpeg_dec(ctx);
 		break;
 	default:
 		vpu_err("invalid queue type: %d\n", vq->type);

@@ -443,6 +443,7 @@ int hantro_g1_jpeg_dec_run(struct hantro_ctx *ctx)
 	const struct jpeg_huff *ac[2], *dc[2];
 	u32 ac1[7] = {}, dc1[2], dc2[2];
 	unsigned int mbw, mbh, lt, i;
+	struct vb2_v4l2_buffer *dst_buf;
 	size_t payload = vb2_get_plane_payload(&src_buf->vb2_buf, 0);
 	dma_addr_t src_dma;
 	u32 ctrl2, stream_off;
@@ -465,24 +466,16 @@ int hantro_g1_jpeg_dec_run(struct hantro_ctx *ctx)
 	}
 	if (ALIGN(hdr.width, MB_DIM) != ctx->src_fmt.width ||
 	    ALIGN(hdr.height, MB_DIM) != ctx->src_fmt.height) {
-		if (hantro_jpeg_srcchg_enabled()) {
-			/* new size in the stream: tell userspace, keep the buffers queued */
-			hantro_jpeg_source_change(ctx, hdr.width, hdr.height);
-			return -EAGAIN;
-		}
-		vpu_err("JPEG: %ux%u does not match the OUTPUT format %ux%u\n",
-			hdr.width, hdr.height, ctx->src_fmt.width, ctx->src_fmt.height);
-		return -EINVAL;
+		/* new size in the stream: tell userspace, keep the buffers queued */
+		hantro_jpeg_source_change(ctx, hdr.width, hdr.height);
+		return -EAGAIN;
 	}
 
 	/* CAPTURE buffers queued during a source change were not size checked: do it here */
-	{
-		struct vb2_v4l2_buffer *dst_buf = hantro_get_dst_buf(ctx);
-
-		if (vb2_plane_size(&dst_buf->vb2_buf, 0) < ctx->dst_fmt.plane_fmt[0].sizeimage) {
-			vpu_err("JPEG: CAPTURE buffer too small for the current format\n");
-			return -EINVAL;
-		}
+	dst_buf = hantro_get_dst_buf(ctx);
+	if (vb2_plane_size(&dst_buf->vb2_buf, 0) < ctx->dst_fmt.plane_fmt[0].sizeimage) {
+		vpu_err("JPEG: CAPTURE buffer too small for the current format\n");
+		return -EINVAL;
 	}
 
 	/* Huffman tables: a missing DHT means the standard tables (T.81 Annex K) */

@@ -237,7 +237,7 @@ static void src_open(struct src *s, const char *dev, const struct canvas *c)
 	if (xioctl(s->fd, VIDIOC_S_FMT, &f))
 		DIE("S_FMT OUTPUT");
 	if (xioctl(s->fd, VIDIOC_SUBSCRIBE_EVENT, &sub))
-		DIE("SUBSCRIBE SOURCE_CHANGE (jpeg_srcchg=0?)");
+		DIE("SUBSCRIBE SOURCE_CHANGE");
 
 	rb.count = 2;
 	rb.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
