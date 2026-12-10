@@ -184,10 +184,12 @@ static int decode(const char *dev, const char *path, unsigned fmt, const char *e
 	}
 
 	/* visible rectangle */
-	sel.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+	sel.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
 	sel.target = V4L2_SEL_TGT_COMPOSE;
-	if (xioctl(fd, VIDIOC_G_SELECTION, &sel))
+	if (xioctl(fd, VIDIOC_G_SELECTION, &sel)) {
+		fprintf(stderr, "G_SELECTION(CAPTURE, COMPOSE): %s\n", strerror(errno));
 		sel.r.width = sel.r.height = 0;
+	}
 
 	rb.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
 	rb.memory = V4L2_MEMORY_MMAP;
@@ -386,7 +388,7 @@ static int ev_cap_start(struct es *e, struct v4l2_format *fc, struct v4l2_select
 	if (xioctl(e->fd, VIDIOC_S_FMT, fc) || fc->fmt.pix_mp.pixelformat != e->fmt)
 		return -2;
 	memset(sel, 0, sizeof(*sel));
-	sel->type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+	sel->type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
 	sel->target = V4L2_SEL_TGT_COMPOSE;
 	if (xioctl(e->fd, VIDIOC_G_SELECTION, sel))
 		sel->r.width = sel->r.height = 0;
