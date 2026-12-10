@@ -1044,6 +1044,18 @@ static const struct v4l2_event hantro_src_ch_event = {
 	.u.src_change.changes = V4L2_EVENT_SRC_CH_RESOLUTION,
 };
 
+/* Return @vbuf to userspace as an empty buffer flagged LAST */
+static void hantro_return_empty_last(struct hantro_ctx *ctx, struct vb2_v4l2_buffer *vbuf)
+{
+	unsigned int i;
+
+	for (i = 0; i < vbuf->vb2_buf.num_planes; i++)
+		vb2_set_plane_payload(&vbuf->vb2_buf, i, 0);
+	vbuf->field = V4L2_FIELD_NONE;
+	vbuf->sequence = ctx->sequence_cap++;
+	v4l2_m2m_last_buffer_done(ctx->fh.m2m_ctx, vbuf);
+}
+
 /* The CAPTURE buffers that follow are the last of the old size: tag the next one LAST */
 static void hantro_jpeg_set_last(struct hantro_ctx *ctx)
 {
@@ -1056,7 +1068,7 @@ static void hantro_jpeg_set_last(struct hantro_ctx *ctx)
 		m2m->next_buf_last = true;
 		return;
 	}
-	v4l2_m2m_last_buffer_done(m2m, dst);
+	hantro_return_empty_last(ctx, dst);
 }
 
 /*
@@ -1282,15 +1294,7 @@ static void hantro_buf_queue(struct vb2_buffer *vb)
 	if (V4L2_TYPE_IS_CAPTURE(vb->vb2_queue->type) &&
 	    vb2_is_streaming(vb->vb2_queue) &&
 	    v4l2_m2m_dst_buf_is_last(ctx->fh.m2m_ctx)) {
-		unsigned int i;
-
-		for (i = 0; i < vb->num_planes; i++)
-			vb2_set_plane_payload(vb, i, 0);
-
-		vbuf->field = V4L2_FIELD_NONE;
-		vbuf->sequence = ctx->sequence_cap++;
-
-		v4l2_m2m_last_buffer_done(ctx->fh.m2m_ctx, vbuf);
+		hantro_return_empty_last(ctx, vbuf);
 		if (!ctx->jpeg_src_chg)
 			v4l2_event_queue_fh(&ctx->fh, &hantro_eos_event);
 		return;

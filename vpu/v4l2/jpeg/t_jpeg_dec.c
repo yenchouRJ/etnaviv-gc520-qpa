@@ -568,6 +568,11 @@ static int run_events(const char *dev, char **files, int nfiles, unsigned fmt, c
 					} else if (!r && (vb.flags & V4L2_BUF_FLAG_LAST)) {
 						lastseen = 1;
 						nlast++;
+						if (pl.bytesused) {
+							printf("FAIL %s: LAST buffer has bytesused %u (want 0)\n",
+							       name, pl.bytesused);
+							fails++;
+						}
 					} else if (r) {
 						break;
 					}
