@@ -360,13 +360,14 @@ static int ma35_drm_probe(struct platform_device *pdev)
 	}
 
 #ifdef CONFIG_DRM_FBDEV_EMULATION
-	if (mem_node) {
-		drm_fbdev_generic_setup(drm_dev, preferred_bpp);
+	/*
+	 * fbdev emulation works with or without a reserved region: the fb is a
+	 * normal GEM DMA buffer, taken from the device's reserved pool when one
+	 * is assigned, otherwise from the global CMA area.
+	 */
+	drm_fbdev_dma_setup(drm_dev, preferred_bpp);
+	if (mem_node)
 		ma35_fbdev_backup_memory(priv, &res);
-	} else {
-		dev_dbg(dev,
-			"Reserved memory node not present. Driver will try dynamic allocation\n");
-	}
 #endif
 
 	return 0;
