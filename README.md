@@ -16,7 +16,7 @@ controller, not the CPU or a GPU shader.
 
 ## Repository layout
 
-The six top-level areas below are listed in implementation order, bottom-up
+The top-level areas below are listed in implementation order, bottom-up
 — each one builds on the artifact(s) produced by the one above it.
 
 ```
@@ -26,6 +26,8 @@ drm-2d-gc520/
 ├── compositor/    Single-process dual-plane compositing (QPA UI + video, atomic KMS)
 ├── wayland/       Two-client Weston/Wayland compositor (QPA UI client + GStreamer video client)
 ├── ivi/           ivi-shell layer management (nu-hmi-controller Weston plugin)
+├── vpu/v4l2/      VC8000NanoD V4L2 stateless decoder (Hantro) with post-processor, JPEG, tests
+├── gst/nucanvas/  GStreamer element: several video streams in one shared NV12 canvas
 └── patches/       Upstream patches (Weston, qtwayland, gst1-plugins-bad) + weston.ini configs
 ```
 
@@ -127,6 +129,36 @@ WAYLAND_DISPLAY=wayland-1 QT_QPA_PLATFORM=etnaviv2d:plane=wayland ./qt_ui_client
 `verify_planes.sh` (`wayland/tests/`) cross-checks that both clients landed
 on separate hardware planes via `/sys/kernel/debug/dri/0/state`.
 
+### 8. Video: VPU, post-processor, JPEG and `nucanvas`
+
+Hardware video decode without copies, on the mainline Hantro V4L2 stateless
+driver (the stateful driver path is not covered here).
+
+- **VPU** (`vpu/v4l2/kernel`): the VC8000NanoD runs as a Hantro V4L2 stateless
+  decoder (H.264, JPEG), driven by the stock GStreamer `v4l2codecs`
+  (`v4l2slh264dec`) and `v4l2jpegdec`/`v4l2videodec` elements.
+- **Post-processor (PP)**: the decoder scales, crops and converts the picture
+  on its way out (NV12, XBGR32, RGB565), so the display controller or
+  `waylandsink` gets the final size and format directly. The H.264 element
+  also has a letterbox option (`borders`). Downstream caps (e.g. a capsfilter
+  with a size) select the PP output.
+- **JPEG**: the same decoder and PP path, so a JPEG can be scaled into a
+  target size or cell.
+- **`nucanvas`** (`gst/nucanvas`, source in `MA35D1_Graphics`): an aggregator
+  that owns one NV12 canvas in a dmabuf and hands each sink pad a cell of it.
+  In canvas mode the decoder writes (decodes + scales) straight into its cell,
+  so N streams are composed with no CPU copy and the canvas goes to
+  `waylandsink`/`kmssink` as one buffer. Without canvas support downstream the
+  element falls back to copying.
+- **Limits**: the cell cannot change resolution mid-stream in canvas mode, a
+  decoder cell cannot be moved at run time, H.264 streams that reorder output
+  are refused in canvas mode, and 1080p canvases can underrun the display
+  bandwidth.
+
+The GStreamer changes live as patches against gst-plugins-bad/good (`patches/`,
+one set per GStreamer version: 1.22 and 1.24); `nucanvas` is a separate package.
+Tests are in `vpu/v4l2/tests` and `vpu/v4l2/jpeg` (run on the board).
+
 ### Test-only components (nothing to deploy)
 
 A few programs exist purely to exercise a code path during development and
@@ -158,6 +190,15 @@ build/verification pass.
 | `CONFIG_CMA` | `y` | Dumb-buffer (`CREATE_DUMB`) allocations backing every client BO ring are CMA-backed on this platform. |
 | `CONFIG_DMA_CMA` | `y` | Required alongside `CONFIG_CMA` for the DRM/KMS dumb-buffer allocation path. |
 | `CONFIG_CMA_SIZE_MBYTES` | `48` | **Not** the Buildroot/vendor-defconfig default (`16`). 16 MB is enough for exactly one client's buffer ring plus Weston's own shadow FB; a second simultaneous client (UI + video) then fails its first `CREATE_DUMB` with `ENOMEM`, since CMA also needs physically-contiguous space (fragmentation eats into the nominal free total). 48 MB matches the prior known-working tree (`ma35d1_br24_qt5`) and covers Weston's shadow FB + a 3-deep NV12 ring (~2.6 MB) + a 3-deep ARGB8888 ring (~7 MB) with headroom. |
+
+| `CONFIG_VIDEO_HANTRO` | `y` | Hantro V4L2 stateless VPU driver (`drivers/media/platform/verisilicon`), used for the VC8000NanoD decoder and post-processor. |
+| `CONFIG_VIDEO_HANTRO_MA35` | `y` | MA35 variant of the above (defaults to on for MA35D1/D0/H0). Depends on `VIDEO_NUVOTON_VC8K` being off. |
+| `CONFIG_VIDEO_NUVOTON_VC8K` | `n` | Vendor stateful VC8000 driver; mutually exclusive with `VIDEO_HANTRO_MA35`. |
+| `CONFIG_MEDIA_SUPPORT` / `_PLATFORM_SUPPORT` / `_CONTROLLER` / `_CONTROLLER_REQUEST_API` | `y` | Media device and request API used by stateless codecs. |
+| `CONFIG_VIDEO_DEV` / `CONFIG_V4L2_MEM2MEM_DEV` / `CONFIG_VIDEOBUF2_DMA_CONTIG` | `y` | V4L2 core, mem2mem and contiguous dma buffers (dmabuf export/import for zero copy). |
+
+With the VPU in use, the build tree's kernel has `CONFIG_CMA_SIZE_MBYTES=96`; the
+48 above is the floor for the 2D stack alone, a decoder and canvas buffers need more.
 
 No other kernel-side config is needed beyond the vendor's baseline MA35D1
 defconfig (atomic-KMS-capable `nuvoton` DRM driver, etnaviv GPU node, etc.)
@@ -199,6 +240,8 @@ defconfig (atomic-KMS-capable `nuvoton` DRM driver, etnaviv GPU node, etc.)
 | `BR2_PACKAGE_GST1_PLUGINS_BASE_PLUGIN_PLAYBACK` / `_TYPEFIND` / `_VIDEOCONVERTSCALE` / `_VIDEOTESTSRC` / `_RAWPARSE` | `y` | `decodebin`/`playbin`, format detection, NV12 convert/scale, test source and raw NV12 input for the video client. |
 | `BR2_PACKAGE_GST1_PLUGINS_BASE_PLUGIN_AUDIOCONVERT` / `_AUDIORESAMPLE` / `_VOLUME` | `y` | Audio path for clips with sound. |
 | `BR2_PACKAGE_GST1_PLUGINS_GOOD` + `_PLUGIN_ISOMP4` / `_AVI` / `_WAVPARSE` | `y` | Demuxers for the H.264 clips. |
+| `BR2_PACKAGE_GST1_PLUGINS_GOOD_PLUGIN_V4L2` | `y` | `v4l2jpegdec`/`v4l2videodec` on the VPU (JPEG decode, PP scaling, canvas mode). |
+| `BR2_PACKAGE_GST1_NUCANVAS` | `y` | `nucanvas` element, `MA35D1_Graphics` `gst/nucanvas`, pinned to tag `v1.2`. All of the above are set by `configs/ma35d1_graphic_qt5.fragment`. |
 | `BR2_PACKAGE_GST1_PLUGINS_BAD` | `y` | Hosts `waylandsink`, `v4l2codecs` and `kms`; patches `0002`/`0003` under `package/gstreamer1/gst1-plugins-bad/` apply automatically at build time. |
 | `BR2_PACKAGE_GST1_PLUGINS_BAD_PLUGIN_WAYLAND` | `y` | `waylandsink` (dmabuf zero-copy to Weston, `ivi_surface` role via patch `0002`). |
 | `BR2_PACKAGE_GST1_PLUGINS_BAD_PLUGIN_V4L2CODECS` | `y` | Stateless V4L2 H.264 decode on the Hantro VPU (auto-selects `libgudev`). |
@@ -224,6 +267,7 @@ not optional, see §"Weston patches" above for what each one does.
 | `qtwayland_git.bbappend`: `0001-compositor-wayland-egl-define-QT_EGL_NO_X11-for-no-X.patch` | | `BR2_PACKAGE_QT5WAYLAND` deliberately unset on Buildroot — `qtwayland` is built on Yocto only as a not-currently-used dependency, kept patched/buildable for a possible future QtQuick compositor |
 | `qt5-env.bbappend`: `do_install:append` sed-patches `QT_QPA_PLATFORM=etnaviv2d` and drops the unconditional `XDG_RUNTIME_DIR` export (`nvt-ma35d1-weston` only) | | n/a — Buildroot's `qt5-env.sh` equivalent needed no such override |
 | `nvt-image-qt5.bb`: `ttf-dejavu-sans(-mono/-condensed)`, `ttf-dejavu-serif(-condensed)` in `IMAGE_INSTALL`; `SYSTEMD_DEFAULT_TARGET:nvt-ma35d1-weston = "graphical.target"`; `kernel-module-etnaviv` installed as a hard `IMAGE_INSTALL:append` dependency when `DISTRO == nvt-ma35d1-weston` (previously a soft `PACKAGE_INSTALL_ATTEMPTONLY`, which silently shipped a GPU-less image if the module was missing — now fails the build loudly instead) | | `BR2_PACKAGE_DEJAVU` + `_MONO` + `_SANS`, `BR2_PACKAGE_FONTCONFIG` |
+| `nvt-ma35d1-weston.conf`: `gstreamer1.0-plugins-base/good`, `-bad-waylandsink`, `-bad-videoparsersbad`, `-bad-v4l2codecs`, `-bad-kms`, `gstreamer1.0-nucanvas` in `IMAGE_INSTALL`; `PACKAGECONFIG:append:pn-gstreamer1.0-plugins-bad = " v4l2codecs kms"` (both off by default in Poky) | | `BR2_PACKAGE_GST1_PLUGINS_*` and `BR2_PACKAGE_GST1_NUCANVAS` rows above. Same in `nvt-ma35h0-weston`. `gstreamer1.0-nucanvas_git.bb` is in meta-ma35d1/h0 only (pinned `SRCREV` of tag `v1.2`) |
 | `gstreamer1.0-plugins-bad_1.22.12.bbappend`: `0002-waylandsink-ivi-application-support.patch` (applied only when `DISTRO_FEATURES` contains `wayland`) | | same patch, `patches/gst1-plugins-bad/`, applied unconditionally there (only one Buildroot distro in this stack) |
 | `gc520_1.7.7.bb` / `vc8000_0.9.0.bb`: `COMPATIBLE_MACHINE` disabled when `DISTRO == nvt-ma35d1-weston` | | these two DirectFB-era packages aren't part of this stack at all on Buildroot either — not installed by this project's `.config` |
 
