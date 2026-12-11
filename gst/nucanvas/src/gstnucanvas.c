@@ -602,7 +602,9 @@ gst_nucanvas_sink_query (GstAggregator * agg, GstAggregatorPad * bpad, GstQuery 
         GST_WARNING_OBJECT (pad, "cell query: %s", why);
         return FALSE;
       }
-      gst_structure_set (st, "canvas-w", G_TYPE_INT, self->width, "canvas-h", G_TYPE_INT, self->height,
+      /* canvas-h is the buffer height (multiple of 16): the VPU post-processor of the decoder misplaces a scaled cell in
+       * a CAPTURE format whose height is not a multiple of 16 (1080), the rows below the canvas are not displayed */
+      gst_structure_set (st, "canvas-w", G_TYPE_INT, self->width, "canvas-h", G_TYPE_INT, (gint) self->canvas.bh,
           "x", G_TYPE_INT, c.x, "y", G_TYPE_INT, c.y, "w", G_TYPE_INT, c.w, "h", G_TYPE_INT, c.h, NULL);
       g_atomic_int_set (&pad->canvas_client, TRUE);
       GST_INFO_OBJECT (pad, "canvas mode: cell %d,%d %dx%d in %dx%d", c.x, c.y, c.w, c.h, self->width, self->height);
